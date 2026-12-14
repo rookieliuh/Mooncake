@@ -1,0 +1,24 @@
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -7614,9 +7614,9 @@
+     // 定位完成后必须恢复——长期保留会使 io_pattern 丢失 get 侧访问统计
+     // 输入，驱逐/准入决策退化为无该输入。注意：batch（BatchGetReplicaListLocal）
+     // 与 put 路径的 RecordAccess 未禁用，A/B 测试需走单 key Get 路径才有效。
+-    // if (record_io_access && io_pattern_runtime_) {
+-    //     io_pattern_runtime_->RecordAccess(key, io_access);
+-    // }
++    if (record_io_access && io_pattern_runtime_) {
++        io_pattern_runtime_->RecordAccess(key, io_access);
++    }
+     (void)record_io_access;
+     (void)io_access;
+     pt_total.End(0);
+@@ -8836,7 +8836,7 @@
+     // hold the metadata shard write lock for up to milliseconds. Restore this
+     // after moving RecordAccess/ScheduleAdmission outside the shard lock or
+     // making feedback processing asynchronous.
+-#if 0
++#if 1
+     if (io_pattern_runtime_) {
+         io_pattern_runtime_->RecordAccess(
+             key, {.object = {object_id.tenant_id, key},

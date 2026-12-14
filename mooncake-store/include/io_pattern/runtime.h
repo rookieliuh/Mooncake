@@ -10,10 +10,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "collector_impl.h"
+#include "async_access_recorder.h"
 #include "degrading_policy_engine.h"
 #include "feedback.h"
 #include "legacy_eviction_ops.h"
@@ -78,6 +79,8 @@ class IoPatternRuntime final {
 
     struct Config {
         IoPatternCollectorImpl::Config collector;
+        bool enable_async_access{false};
+        AsyncAccessRecorder::Config async_access;
         uint64_t analysis_window_ns{60'000'000'000ULL};
         uint64_t analysis_timeout_us{500'000};
         size_t max_analysis_keys{100'000};
@@ -158,6 +161,13 @@ class IoPatternRuntime final {
 
     void ReportInferenceMetrics(const InferenceMetrics& metrics);
     void RecordAccess(const std::string& key, const AccessRecord& record);
+    void ProcessAccess(AsyncAccessRecorder::Event event);
+    uint64_t AccessEpoch(const ObjectRef& object) const;
+    void InvalidateAccess(const ObjectRef& object);
+    bool TryRecordAccess(AccessRecord record, uint64_t epoch,
+                         bool admission = false);
+    bool WaitForAccessIdle(std::chrono::milliseconds timeout);
+    AsyncAccessRecorder::Stats AccessStats() const;
     void RecordStorageMetric(const StorageMetric& metric);
     void MergeSnapshot(const IoPatternSnapshot& snapshot);
     // Applies an authoritative tier transition reported by the owner of the
@@ -216,16 +226,17 @@ class IoPatternRuntime final {
         bool analysis_degraded{false};
         uint64_t analysis_elapsed_us{0};
     };
-    PlannedPolicy BuildPolicy(CacheTier eviction_tier,
-                              uint64_t eviction_bytes,
-                              const TraceHistory& trace,
-                              const std::vector<ObjectRef>& admissions,
-                              const std::string& session_id,
-                              uint64_t min_idle_time_us = 0,
-                              bool tier_down = false);
+    PlannedPolicy BuildPolicy(
+        CacheTier eviction_tier, uint64_t eviction_bytes,
+        const TraceHistory& trace, const std::vector<ObjectRef>& admissions,
+        const std::string& session_id, uint64_t min_idle_time_us = 0,
+        bool tier_down = false,
+        std::optional<IoPatternSnapshot> snapshot = std::nullopt);
     void AdmissionWorker();
-    ErrorCode ExecuteAdmission(const ObjectRef& object, CacheTier target_tier,
-                               const std::string& session_id);
+    uint64_t ObservationTimeNs() const;
+    bool RecordAccessImpl(const std::string& key, const AccessRecord& record,
+                          std::optional<uint64_t> epoch);
+    void StopWorkers();
 
     // Report-driven cycle internals (single background worker).
     void ReportDrivenWorker();
@@ -250,6 +261,7 @@ class IoPatternRuntime final {
         CacheTier target_tier{CacheTier::kL1Host};
         std::string session_id;
     };
+    void ExecuteAdmissions(const std::deque<PendingAdmission>& batch);
 
     Config config_;
     std::shared_ptr<IoPatternReporter> reporter_;
@@ -264,7 +276,7 @@ class IoPatternRuntime final {
     const std::chrono::steady_clock::time_point started_at_{
         std::chrono::steady_clock::now()};
     mutable std::mutex feedback_state_mutex_;
-    std::unordered_set<ObjectRef, ObjectRefHash> pending_prefetches_;
+    std::unordered_map<ObjectRef, uint64_t, ObjectRefHash> pending_prefetches_;
     uint64_t feedback_accesses_{0};
     uint64_t feedback_hits_{0};
     float previous_hit_rate_{0.0F};
@@ -288,6 +300,8 @@ class IoPatternRuntime final {
     bool report_stopping_{false};
     bool report_worker_busy_{false};
     uint64_t report_cycle_id_{0};
+    // Created last, stopped first: callbacks use all of the state above.
+    std::unique_ptr<AsyncAccessRecorder> async_access_;
 };
 
 }  // namespace mooncake::io_pattern

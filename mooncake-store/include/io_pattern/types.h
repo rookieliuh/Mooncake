@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -217,6 +218,24 @@ struct PolicyContext {
     // so deriving it would label every candidate a demotion and disable eviction
     // entirely.
     bool tier_down{false};
+
+    // Local-only indexes. Build once per immutable policy cycle; positions
+    // remain valid when this context is copied/moved (unlike stored pointers).
+    std::unordered_map<ObjectRef, size_t, ObjectRefHash> key_index;
+    std::unordered_map<ObjectRef, size_t, ObjectRefHash> pattern_index;
+    bool indexed{false};
+
+    void BuildIndexes() {
+        key_index.clear();
+        pattern_index.clear();
+        key_index.reserve(snapshot.keys.size());
+        pattern_index.reserve(analysis.keys.size());
+        for (size_t i = 0; i < snapshot.keys.size(); ++i)
+            key_index.emplace(snapshot.keys[i].object, i);
+        for (size_t i = 0; i < analysis.keys.size(); ++i)
+            pattern_index.emplace(analysis.keys[i].object, i);
+        indexed = true;
+    }
 };
 
 struct TraceEvent {

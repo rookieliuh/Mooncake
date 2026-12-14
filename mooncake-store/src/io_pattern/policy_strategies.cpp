@@ -7,16 +7,14 @@
 namespace mooncake::io_pattern {
 namespace {
 
-const KeyPattern* FindPattern(const ObjectRef& object,
-                              const PatternResult& result) {
-    const auto it = std::find_if(
-        result.keys.begin(), result.keys.end(),
-        [&object](const KeyPattern& pattern) { return pattern.object == object; });
-    return it == result.keys.end() ? nullptr : &*it;
-}
-
 const KeyMetrics* FindMetrics(const ObjectRef& object,
-                              const IoPatternSnapshot& snapshot) {
+                              const PolicyContext& context) {
+    const auto& snapshot = context.snapshot;
+    if (context.indexed) {
+        const auto it = context.key_index.find(object);
+        return it == context.key_index.end() ? nullptr
+                                             : &snapshot.keys[it->second];
+    }
     const auto it = std::find_if(
         snapshot.keys.begin(), snapshot.keys.end(),
         [&object](const KeyMetrics& key) { return key.object == object; });
@@ -59,6 +57,15 @@ EvictionPlan ScoreBasedEvictionOps::Evaluate(const PolicyContext& context,
                                               CacheTier tier,
                                               uint64_t target_bytes) const {
     EvictionPlan plan{.source_tier = tier, .target_bytes = target_bytes};
+    if (target_bytes == 0) return plan;
+    // Direct Ops callers need the same linear lookup cost as runtime cycles.
+    // emplace preserves the old first-match semantics for duplicate objects.
+    std::unordered_map<ObjectRef, const KeyPattern*, ObjectRefHash> patterns;
+    if (!context.indexed) {
+        patterns.reserve(context.analysis.keys.size());
+        for (const auto& pattern : context.analysis.keys)
+            patterns.emplace(pattern.object, &pattern);
+    }
     // The driver owns the action: a tier-down pass selects the same victims an
     // eviction pass would, and only the executor's action differs. Deriving it
     // from target_tier is not possible -- TierDownTarget() returns source+1 for
@@ -108,7 +115,15 @@ EvictionPlan ScoreBasedEvictionOps::Evaluate(const PolicyContext& context,
         if (is_already_paved(key)) {
             continue;
         }
-        const auto* pattern = FindPattern(key.object, context.analysis);
+        const KeyPattern* pattern = nullptr;
+        if (context.indexed) {
+            const auto it = context.pattern_index.find(key.object);
+            if (it != context.pattern_index.end())
+                pattern = &context.analysis.keys[it->second];
+        } else {
+            const auto it = patterns.find(key.object);
+            if (it != patterns.end()) pattern = it->second;
+        }
         if (pattern == nullptr) {
             continue;
         }
@@ -161,10 +176,6 @@ EvictionPlan ScoreBasedEvictionOps::Evaluate(const PolicyContext& context,
               [](const EvictionCandidate& lhs, const EvictionCandidate& rhs) {
                   return lhs.score > rhs.score;
               });
-    if (target_bytes == 0) {
-        plan.candidates.clear();
-        return plan;
-    }
     if (config_.max_candidates != 0 &&
         plan.candidates.size() > config_.max_candidates) {
         plan.candidates.resize(config_.max_candidates);
@@ -186,7 +197,7 @@ AdmissionResult PrefixMatchAdmissionOps::Evaluate(
     const ObjectRef& object, CacheTier target_tier,
     const PolicyContext& context) const {
     AdmissionResult result{.object = object, .target_tier = target_tier};
-    const auto* key = FindMetrics(object, context.snapshot);
+    const auto* key = FindMetrics(object, context);
     if (key == nullptr) {
         return result;
     }
@@ -224,6 +235,17 @@ PrefetchPlan TraceBasedPrefetchOps::Evaluate(
     const PolicyContext& context, const TraceHistory& trace) const {
     PrefetchPlan plan{.strategy = config_.strategy,
                       .timeout_us = config_.timeout_us};
+    if (trace.events.empty()) return plan;
+    std::unordered_map<ObjectRef, const KeyMetrics*, ObjectRefHash> metrics;
+    std::unordered_map<ObjectRef, const KeyPattern*, ObjectRefHash> patterns;
+    if (!context.indexed) {
+        metrics.reserve(context.snapshot.keys.size());
+        patterns.reserve(context.analysis.keys.size());
+        for (const auto& key : context.snapshot.keys)
+            metrics.emplace(key.object, &key);
+        for (const auto& pattern : context.analysis.keys)
+            patterns.emplace(pattern.object, &pattern);
+    }
     std::unordered_map<ObjectRef, bool, ObjectRefHash> seen;
     for (const auto& event : trace.events) {
         if (!event.is_hit ||
@@ -231,14 +253,25 @@ PrefetchPlan TraceBasedPrefetchOps::Evaluate(
             seen.contains(event.object)) {
             continue;
         }
-        const auto* key = FindMetrics(event.object, context.snapshot);
+        const KeyMetrics* key = nullptr;
+        const KeyPattern* pattern = nullptr;
+        if (context.indexed) {
+            key = FindMetrics(event.object, context);
+            const auto it = context.pattern_index.find(event.object);
+            if (it != context.pattern_index.end())
+                pattern = &context.analysis.keys[it->second];
+        } else {
+            const auto it = metrics.find(event.object);
+            if (it != metrics.end()) key = it->second;
+            const auto pit = patterns.find(event.object);
+            if (pit != patterns.end()) pattern = pit->second;
+        }
         if (key == nullptr) {
             continue;
         }
         PrefetchCandidate candidate;
         candidate.object = event.object;
         candidate.bytes = key->block_size;
-        const auto* pattern = FindPattern(event.object, context.analysis);
         candidate.confidence = pattern == nullptr ? 0.0F : pattern->confidence;
         if (candidate.confidence < config_.minimum_confidence) {
             continue;

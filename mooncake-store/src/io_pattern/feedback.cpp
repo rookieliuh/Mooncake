@@ -13,19 +13,25 @@ PolicyFeedbackStats PolicyFeedbackWindow::Snapshot() const {
     std::lock_guard lock(mutex_);
     PolicyFeedbackStats stats;
     stats.samples = samples_.size();
+    float prefetch_sum = 0.0F;
+    size_t prefetch_samples = 0;
     for (const auto& sample : samples_) {
         stats.hit_rate_delta += sample.hit_rate_delta;
         stats.eviction_churn += sample.eviction_churn;
         stats.ttft_delta += sample.ttft_delta;
-        stats.prefetch_accuracy += sample.prefetch_accuracy;
+        if (sample.prefetch_accuracy >= 0.0F) {
+            prefetch_sum += sample.prefetch_accuracy;
+            ++prefetch_samples;
+        }
     }
     if (stats.samples != 0) {
         const float divisor = static_cast<float>(stats.samples);
         stats.hit_rate_delta /= divisor;
         stats.eviction_churn /= divisor;
         stats.ttft_delta /= divisor;
-        stats.prefetch_accuracy /= divisor;
     }
+    if (prefetch_samples != 0)
+        stats.prefetch_accuracy = prefetch_sum / prefetch_samples;
     return stats;
 }
 
@@ -37,7 +43,9 @@ bool AdaptivePolicyTuner::Tune(const PolicyFeedbackStats& stats,
         negative_streak_ = 0;
     }
     if (negative_windows_ == 0 || negative_streak_ < negative_windows_) {
-        if (stats.eviction_churn > 0.5F || stats.prefetch_accuracy < 0.2F ||
+        if (stats.eviction_churn > 0.5F ||
+            (stats.prefetch_accuracy >= 0.0F &&
+             stats.prefetch_accuracy < 0.2F) ||
             stats.ttft_delta > 0.1F) {
             conservative_ = true;
             config.prefix_weight *= 0.9F;

@@ -14,14 +14,14 @@ struct PolicyFeedbackSample {
     float hit_rate_delta{0.0F};
     float eviction_churn{0.0F};
     float ttft_delta{0.0F};
-    float prefetch_accuracy{0.0F};
+    float prefetch_accuracy{-1.0F};  // Negative means not observed.
 };
 
 struct PolicyFeedbackStats {
     float hit_rate_delta{0.0F};
     float eviction_churn{0.0F};
     float ttft_delta{0.0F};
-    float prefetch_accuracy{0.0F};
+    float prefetch_accuracy{-1.0F};
     size_t samples{0};
 };
 

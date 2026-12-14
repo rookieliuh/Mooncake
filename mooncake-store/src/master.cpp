@@ -153,6 +153,10 @@ DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
 DEFINE_double(nof_eviction_high_watermark_ratio,
               mooncake::DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO,
               "Ratio of high watermark trigger eviction in NoF SSD");
+DEFINE_string(io_pattern_access_mode, "async",
+              "Master access observations: disabled, sync, or async");
+DEFINE_uint32(io_pattern_access_queue_capacity, 4096,
+              "Total bounded async access queue slots (must be positive)");
 DEFINE_bool(io_pattern_cold_eviction, false,
             "Enable report-driven cold-data eviction (embedded CFM component): "
             "merged client reports may drive bounded evictions of the coldest "
@@ -578,6 +582,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("nof_eviction_high_watermark_ratio",
                              &master_config.nof_eviction_high_watermark_ratio,
                              FLAGS_nof_eviction_high_watermark_ratio);
+    default_config.GetString("io_pattern_access_mode",
+                             &master_config.io_pattern_access_mode,
+                             FLAGS_io_pattern_access_mode);
+    default_config.GetUInt32("io_pattern_access_queue_capacity",
+                             &master_config.io_pattern_access_queue_capacity,
+                             FLAGS_io_pattern_access_queue_capacity);
     default_config.GetBool("io_pattern_cold_eviction",
                            &master_config.io_pattern_cold_eviction,
                            FLAGS_io_pattern_cold_eviction);
@@ -960,6 +970,18 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.nof_eviction_high_watermark_ratio =
             FLAGS_nof_eviction_high_watermark_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("io_pattern_access_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.io_pattern_access_mode = FLAGS_io_pattern_access_mode;
+    }
+    if ((google::GetCommandLineFlagInfo("io_pattern_access_queue_capacity",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.io_pattern_access_queue_capacity =
+            FLAGS_io_pattern_access_queue_capacity;
     }
     if ((google::GetCommandLineFlagInfo("io_pattern_cold_eviction", &info) &&
          !info.is_default) ||

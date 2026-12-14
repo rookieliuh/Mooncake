@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "tenant_quota_policy_store.h"
+#include "io_pattern/cfm_service.h"
 #include "types.h"
 #include "utils.h"
 
@@ -725,6 +726,55 @@ static bool InjectLocalDiskReplicaForTest(MasterService& service,
     sm.transport_endpoint = transport_endpoint;
     std::vector<StorageObjectMetadata> metas{sm};
     return service.NotifyOffloadSuccess(client_id, tasks, metas).has_value();
+}
+
+TEST_F(MasterServiceTest, DisabledObservationsPreservePutAndGetResults) {
+    MasterServiceConfig config;
+    config.io_pattern_access_mode = "disabled";
+    MasterService service(config);
+    const std::string segment_name = "io_disabled_segment";
+    const auto segment = PrepareSimpleSegment(service, segment_name);
+    const auto key =
+        PutObjectOnSegment(service, segment.client_id, segment_name);
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service.GetReplicaList(key, tenant).has_value());
+    const auto batch = service.BatchGetReplicaList({key, "missing"}, tenant);
+    ASSERT_EQ(batch.size(), 2u);
+    EXPECT_TRUE(batch.front().has_value());
+    EXPECT_FALSE(batch.back().has_value());
+    EXPECT_TRUE(service.GetCfmService()->Snapshot().keys.empty());
+}
+
+TEST_F(MasterServiceTest, PutObservationTracksTheFinalizedReplica) {
+    using io_pattern::CacheTier;
+    using io_pattern::CacheTierBit;
+    MasterServiceConfig config;
+    config.io_pattern_access_mode = "sync";
+    MasterService service(config);
+    const auto owner = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    const std::string key = "mixed_io_tiers";
+    ASSERT_TRUE(
+        service.PutStart(owner.client_id, key, tenant, 1024, ReplicateConfig{})
+            .has_value());
+    ASSERT_TRUE(InjectLocalDiskReplicaForTest(service, owner.client_id, key,
+                                              1024, "disk_endpoint"));
+    ASSERT_TRUE(
+        service.PutEnd(owner.client_id, key, tenant, ReplicaType::LOCAL_DISK)
+            .has_value());
+    const auto disk = service.GetCfmService()->Snapshot();
+    ASSERT_EQ(disk.keys.size(), 1u);
+    EXPECT_EQ(disk.keys.front().replica_tiers,
+              CacheTierBit(CacheTier::kLocalDisk));
+    EXPECT_EQ(disk.keys.front().access_count_window, 1u);
+    ASSERT_TRUE(service.PutEnd(owner.client_id, key, tenant, ReplicaType::ALL)
+                    .has_value());
+    const auto both = service.GetCfmService()->Snapshot();
+    ASSERT_EQ(both.keys.size(), 1u);
+    EXPECT_EQ(
+        both.keys.front().replica_tiers,
+        CacheTierBit(CacheTier::kLocalDisk) | CacheTierBit(CacheTier::kL1Host));
+    EXPECT_EQ(both.keys.front().access_count_window, 2u);
 }
 
 // A key offloaded by multiple nodes must keep one LOCAL_DISK replica per node

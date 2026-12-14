@@ -57,6 +57,7 @@ namespace mooncake {
 namespace io_pattern {
 class CfmService;
 class IoPatternRuntime;
+struct AccessObservation;
 }
 
 // Forward declaration for MasterSnapshotManager
@@ -1928,6 +1929,14 @@ class MasterService {
         const std::chrono::system_clock::time_point& now)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
+    auto PutEndMetadata(
+        const UUID& client_id, const ObjectMeta& object_meta,
+        const TenantId& tenant_id, ReplicaType replica_type,
+        uint32_t write_batch_size, bool overwrite,
+        const std::string& operation_id,
+        std::optional<io_pattern::AccessObservation>* observation)
+        -> tl::expected<void, ErrorCode>;
+
     auto PutEndInternal(const UUID& client_id, const ObjectMeta& object_meta,
                         const TenantId& tenant_id, ReplicaType replica_type,
                         uint32_t write_batch_size, bool overwrite,
@@ -2496,6 +2505,16 @@ class MasterService {
     // to the keys this master owns are merged into the local runtime over the
     // regular coro_rpc endpoint, so no remote reporting channel, policy poller
     // or credential is needed.
+    enum class IoAccessMode { kDisabled, kSync, kAsync };
+    IoAccessMode io_access_mode_{IoAccessMode::kAsync};
+    bool ObserveMasterAccess() const {
+        return io_access_mode_ != IoAccessMode::kDisabled &&
+               io_pattern_runtime_;
+    }
+    io_pattern::AccessObservation GetObservation(
+        const TenantId& tenant, const std::string& key, uint64_t size,
+        const Replica::Descriptor& replica) const;
+    void RecordIoAccess(io_pattern::AccessObservation event);
     std::shared_ptr<io_pattern::IoPatternRuntime> io_pattern_runtime_;
     std::shared_ptr<io_pattern::CfmService> io_pattern_cfm_service_;
 

@@ -429,7 +429,22 @@ MasterService::MasterService(const MasterServiceConfig& config)
                   << ")";
     }
 
+    if (config.io_pattern_access_mode == "disabled") {
+        io_access_mode_ = IoAccessMode::kDisabled;
+    } else if (config.io_pattern_access_mode == "sync") {
+        io_access_mode_ = IoAccessMode::kSync;
+    } else if (config.io_pattern_access_mode != "async") {
+        throw std::invalid_argument(
+            "io_pattern_access_mode must be disabled, sync or async");
+    }
+    if (config.io_pattern_access_queue_capacity == 0)
+        throw std::invalid_argument(
+            "io_pattern_access_queue_capacity must be positive");
     io_pattern::IoPatternRuntime::Config io_pattern_config;
+    io_pattern_config.enable_async_access =
+        io_access_mode_ == IoAccessMode::kAsync;
+    io_pattern_config.async_access.capacity =
+        config.io_pattern_access_queue_capacity;
     // Report-driven execution: a SubMaster that merges ownership-addressed
     // client reports runs its own analysis -> decision -> execution cycle on
     // every accepted report (report_snapshot / report_metric_batch). This is
@@ -6102,6 +6117,8 @@ MasterService::EraseMetadata(
     // 广播释放到所有 peer 的 keepalive 注册表；kHandoff（slot 迁移）跳过，
     // 保留数据字节并让导入方接管远程释放责任。
     EnqueueRemoteFreeIfTracked(tenant_id, key, quota_mode);
+    if (ObserveMasterAccess())
+        io_pattern_runtime_->InvalidateAccess({tenant_id, key});
     auto next = tenant_state.metadata.erase(it);
     DecrementTenantMetadataObjectCount(tenant_id);
     if (had_completed_disk && shard) {
@@ -7450,10 +7467,46 @@ ErrorCode MasterService::VSegmentPutRevoke(
                                        operation_id);
 }
 
+io_pattern::AccessObservation MasterService::GetObservation(
+    const TenantId& tenant, const std::string& key, uint64_t size,
+    const Replica::Descriptor& replica) const {
+    using io_pattern::CacheTier;
+    io_pattern::AccessObservation event{
+        .access = {
+            .object = {tenant, key},
+            .observed_at_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count()),
+            .block_size = size,
+            .tier =
+                replica.is_memory_replica() || replica.is_vsegment_replica()
+                    ? CacheTier::kL1Host
+                    : (replica.is_local_disk_replica() ? CacheTier::kLocalDisk
+                                                       : CacheTier::kL3NofSsd),
+            .operation = io_pattern::IoOperation::kGet,
+            .is_hit = true}};
+    event.epoch = io_pattern_runtime_->AccessEpoch(event.access.object);
+    return event;
+}
+
+void MasterService::RecordIoAccess(io_pattern::AccessObservation event) {
+    SpDiag::PerfPoint pt(PerfKey::MASTER_IO_ACCESS_SUBMIT,
+                         SpDiag::PerfLevel::SUB_SYSTEM);
+    pt.Start();
+    if (io_access_mode_ == IoAccessMode::kAsync) {
+        io_pattern_runtime_->TryRecordAccess(std::move(event.access),
+                                             event.epoch, event.admission);
+    } else {
+        io_pattern_runtime_->ProcessAccess(std::move(event));
+    }
+    pt.End(0);
+}
+
 auto MasterService::GetReplicaListLocal(const ObjectIdentity& object_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
-    // 单 key get 全函数归因：入口 → 响应返回（含 RecordAccess）。
-    // 层级：Total ⊃ Core（owner 7 段）+ MASTER_IO_*（RecordAccess）+ 残差。
+    // Total includes access submission. In async mode MASTER_IO_* collector
+    // and feedback points run on the worker, outside this request's timing.
     SpDiag::PerfPoint pt_total(PerfKey::MASTER_GET_LOCAL_TOTAL,
                                SpDiag::PerfLevel::KEY_MODULE);
     pt_total.Start();
@@ -7477,8 +7530,7 @@ auto MasterService::GetReplicaListLocal(const ObjectIdentity& object_id)
 
     GetReplicaListResponse resp({}, default_kv_lease_ttl_);
     bool promotion_eligible = false;
-    io_pattern::AccessRecord io_access;
-    bool record_io_access = false;
+    std::optional<io_pattern::AccessObservation> observation;
     {
         // shard 读锁归因：MetadataAccessorRO 构造 = shard mutex 共享锁 +
         // tenant/metadata/processing 三次哈希查找。构造函数无法将锁与查找
@@ -7577,23 +7629,10 @@ auto MasterService::GetReplicaListLocal(const ObjectIdentity& object_id)
         resp = GetReplicaListResponse(std::move(replica_list),
                                       default_kv_lease_ttl_,
                                       metadata.object_checksum);
-        io_access.object = {object_id.tenant_id, key};
-        io_access.observed_at_ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-        io_access.block_size = metadata.size;
-        // LOCAL_DISK is reported as its own tier: it is the only tier the store
-        // can promote from, and collapsing it into kL3NofSsd made local-disk and
-        // NoF-only objects indistinguishable to the policy.
-        io_access.tier = resp.replicas[0].is_memory_replica()
-                             ? io_pattern::CacheTier::kL1Host
-                             : (resp.replicas[0].is_local_disk_replica()
-                                    ? io_pattern::CacheTier::kLocalDisk
-                                    : io_pattern::CacheTier::kL3NofSsd);
-        io_access.operation = io_pattern::IoOperation::kGet;
-        io_access.is_hit = true;
-        record_io_access = true;
+        if (ObserveMasterAccess())
+            observation.emplace(GetObservation(object_id.tenant_id, key,
+                                               metadata.size,
+                                               resp.replicas.front()));
     }
     // RO accessor released. Safe to take a fresh RW accessor now.
     if (promotion_eligible) {
@@ -7606,19 +7645,10 @@ auto MasterService::GetReplicaListLocal(const ObjectIdentity& object_id)
         TryPushPromotionQueue(object_id);
         pt_promo.End(0);
     }
-    // Core 覆盖至 promotion 入队；RecordAccess 由 MASTER_IO_* 单独归因，
-    // 计入 Total（Total - Core - MASTER_IO_* = 未覆盖残差）。
+    // Core ends at promotion submission. MASTER_IO_ACCESS_SUBMIT measures
+    // foreground observation overhead; worker timings are not additive here.
     pt_core.End(0);
-    // TODO(P99-diag): 临时禁用 get 路径 RecordAccess（内部 collector/
-    // observability/feedback_state 多把 mutex 是疑似锁竞争点），A/B 对比
-    // 定位完成后必须恢复——长期保留会使 io_pattern 丢失 get 侧访问统计
-    // 输入，驱逐/准入决策退化为无该输入。注意：batch（BatchGetReplicaListLocal）
-    // 与 put 路径的 RecordAccess 未禁用，A/B 测试需走单 key Get 路径才有效。
-    // if (record_io_access && io_pattern_runtime_) {
-    //     io_pattern_runtime_->RecordAccess(key, io_access);
-    // }
-    (void)record_io_access;
-    (void)io_access;
+    if (observation) RecordIoAccess(std::move(*observation));
     pt_total.End(0);
     EnrichVSegmentLayouts(&resp);
     return resp;
@@ -7838,6 +7868,9 @@ MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
         pt_group_route.End(0);
     }
 
+    std::vector<io_pattern::AsyncAccessRecorder::Event> io_events;
+    const bool observe = ObserveMasterAccess();
+    if (observe) io_events.reserve(keys.size());
     const size_t start_shard = randomIndex(kNumShards);
     for (size_t scanned = 0; scanned < kNumShards; ++scanned) {
         const size_t shard_idx =
@@ -7847,7 +7880,6 @@ MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
         }
 
         std::vector<ObjectIdentity> promotion_candidates;
-        std::vector<io_pattern::AccessRecord> io_accesses;
         // 锁获取归因：snapshot_mutex_ 共享锁 + shard 读锁（MetadataShardAccessorRO）。
         // 写者（MountSegment/快照/晋升）持锁时在此排队 → 尾延迟来源。
         SpDiag::PerfPoint pt_shard_lock(PerfKey::MASTER_GET_SHARD_LOCK,
@@ -7939,24 +7971,10 @@ MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
                 results[original_idx] = GetReplicaListResponse(
                     std::move(replica_list), default_kv_lease_ttl_,
                     metadata.object_checksum);
-                io_accesses.push_back(
-                    {.object = {normalized_tenant, key},
-                     .observed_at_ns = static_cast<uint64_t>(
-                         std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now()
-                                 .time_since_epoch())
-                             .count()),
-                     .block_size = metadata.size,
-                     .tier =
-                         results[original_idx]->replicas[0].is_memory_replica()
-                             ? io_pattern::CacheTier::kL1Host
-                             : (results[original_idx]
-                                        ->replicas[0]
-                                        .is_local_disk_replica()
-                                    ? io_pattern::CacheTier::kLocalDisk
-                                    : io_pattern::CacheTier::kL3NofSsd),
-                     .operation = io_pattern::IoOperation::kGet,
-                     .is_hit = true});
+                if (observe)
+                    io_events.push_back(GetObservation(
+                        normalized_tenant, key, metadata.size,
+                        results[original_idx]->replicas.front()));
             }
             pt_build.End(0);
         }
@@ -7969,18 +7987,13 @@ MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
             TryPushPromotionQueue(object_id);
             pt_promo.End(0);
         }
-        if (io_pattern_runtime_) {
-            // io_pattern 记录归因：逐 key RecordAccess（930 访问模式统计），
-            // 每次带 shard 访问计 1 tick。位于 pt_build 之外的未覆盖段。
-            SpDiag::PerfPoint pt_io_record(PerfKey::MASTER_GET_IO_RECORD,
-                                           SpDiag::PerfLevel::SUB_SYSTEM);
-            pt_io_record.Start();
-            for (const auto& access : io_accesses) {
-                io_pattern_runtime_->RecordAccess(access.object.key, access);
-            }
-            pt_io_record.End(0);
-        }
     }
+    if (!observe) return results;
+    SpDiag::PerfPoint pt_io_record(PerfKey::MASTER_GET_IO_RECORD,
+                                   SpDiag::PerfLevel::SUB_SYSTEM);
+    pt_io_record.Start();
+    for (auto& event : io_events) RecordIoAccess(std::move(event));
+    pt_io_record.End(0);
 
     return results;
 }
@@ -8657,6 +8670,21 @@ auto MasterService::PutEndInternal(
     uint32_t write_batch_size, bool overwrite,
     const std::string& operation_id)
     -> tl::expected<void, ErrorCode> {
+    std::optional<io_pattern::AccessObservation> observation;
+    auto result =
+        PutEndMetadata(client_id, object_meta, tenant_id, replica_type,
+                       write_batch_size, overwrite, operation_id,
+                       ObserveMasterAccess() ? &observation : nullptr);
+    if (result && observation) RecordIoAccess(std::move(*observation));
+    return result;
+}
+
+auto MasterService::PutEndMetadata(
+    const UUID& client_id, const ObjectMeta& object_meta,
+    const TenantId& tenant_id, ReplicaType replica_type,
+    uint32_t write_batch_size, bool overwrite, const std::string& operation_id,
+    std::optional<io_pattern::AccessObservation>* observation)
+    -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(snapshot_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
@@ -8732,6 +8760,7 @@ auto MasterService::PutEndInternal(
     SpDiag::PerfPoint pt_metadata(PerfKey::MASTER_PUT_END_METADATA,
                                   SpDiag::PerfLevel::MODULE);
     pt_metadata.Start();
+    std::optional<io_pattern::CacheTier> completed_tier;
     metadata.VisitReplicas(
         [replica_type](const Replica& replica) {
             if (replica.is_vsegment_replica()) {
@@ -8755,7 +8784,19 @@ auto MasterService::PutEndInternal(
             }
             return replica.type() == replica_type;
         },
-        [](Replica& replica) { replica.mark_complete(); });
+        [&](Replica& replica) {
+            replica.mark_complete();
+            if (!observation ||
+                completed_tier == io_pattern::CacheTier::kL1Host)
+                return;
+            using io_pattern::CacheTier;
+            if (replica.is_memory_replica() || replica.is_vsegment_replica())
+                completed_tier = CacheTier::kL1Host;
+            else if (replica.is_local_disk_replica())
+                completed_tier = CacheTier::kLocalDisk;
+            else
+                completed_tier = CacheTier::kL3NofSsd;
+        });
 
     if (object_meta.object_checksum.has_value() ||
         replica_type == ReplicaType::ALL ||
@@ -8831,38 +8872,6 @@ auto MasterService::PutEndInternal(
     metadata.GrantLease(0, default_kv_soft_pin_ttl_);
     PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
 
-    // TODO(P99-diag): Temporarily disable PutEnd IO-pattern recording. The
-    // synchronous feedback path runs every 64 accesses and was observed to
-    // hold the metadata shard write lock for up to milliseconds. Restore this
-    // after moving RecordAccess/ScheduleAdmission outside the shard lock or
-    // making feedback processing asynchronous.
-#if 0
-    if (io_pattern_runtime_) {
-        io_pattern_runtime_->RecordAccess(
-            key, {.object = {object_id.tenant_id, key},
-                  .observed_at_ns = static_cast<uint64_t>(
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          std::chrono::steady_clock::now().time_since_epoch())
-                          .count()),
-                  .block_size = metadata.size,
-                  .tier = replica_type == ReplicaType::MEMORY
-                              ? io_pattern::CacheTier::kL1Host
-                              : (replica_type == ReplicaType::LOCAL_DISK
-                                     ? io_pattern::CacheTier::kLocalDisk
-                                     : io_pattern::CacheTier::kL3NofSsd),
-                  .operation = io_pattern::IoOperation::kPut,
-                  .is_hit = true,
-                  .write_batch_size = write_batch_size,
-                  .overwrite = overwrite});
-        if (replica_type != ReplicaType::MEMORY) {
-            io_pattern_runtime_->ScheduleAdmission(
-                {object_id.tenant_id, key}, io_pattern::CacheTier::kL1Host);
-        }
-    }
-#endif
-    (void)write_batch_size;
-    (void)overwrite;
-
     if (enable_oplog_ && ordered_oplog_writer_) {
         SpDiag::PerfPoint pt_object_oplog(
             PerfKey::MASTER_PUT_END_OBJECT_OPLOG, SpDiag::PerfLevel::MODULE);
@@ -8877,6 +8886,25 @@ auto MasterService::PutEndInternal(
         }
     }
 
+    if (completed_tier) {
+        auto& event = observation->emplace();
+        event.access = {
+            .object = {object_id.tenant_id, key},
+            .observed_at_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count()),
+            .block_size = metadata.size,
+            .tier = *completed_tier,
+            .operation = io_pattern::IoOperation::kPut,
+            .is_hit = true,
+            .write_batch_size = write_batch_size,
+            .overwrite = overwrite};
+        event.epoch = io_pattern_runtime_->AccessEpoch(event.access.object);
+        event.admission =
+            *completed_tier == io_pattern::CacheTier::kLocalDisk &&
+            !has_memory_replica;
+    }
     pt_metadata.End(0);
     pt_shard_lock_hold.End(0);
     return {};
@@ -12788,8 +12816,22 @@ auto MasterService::NotifyPromotionFailure(
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
+    auto next_io_log = std::chrono::steady_clock::now();
     auto last_discard_time = std::chrono::system_clock::now();
     while (eviction_running_) {
+        if (io_pattern_runtime_ &&
+            std::chrono::steady_clock::now() >= next_io_log) {
+            const auto stats = io_pattern_runtime_->AccessStats();
+            const auto obs = io_pattern_runtime_->ObservabilitySnapshot();
+            LOG(INFO) << "[IO-ACCESS] accepted=" << stats.accepted
+                      << " processed=" << stats.processed
+                      << " dropped=" << stats.dropped
+                      << " failed=" << stats.failed
+                      << " pending=" << stats.pending
+                      << " report_drops=" << obs.report_drop_count;
+            next_io_log =
+                std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        }
         const auto now = std::chrono::system_clock::now();
         double used_ratio =
             MasterMetricManager::instance().get_global_mem_used_ratio();

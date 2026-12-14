@@ -346,3 +346,5 @@ PERF_KEY_DEF(MASTER_VSEG_PUT_START_SHARD_LOCK_WAIT,    "master_service.cpp::TryV
 PERF_KEY_DEF(MASTER_VSEG_PUT_START_METADATA_MUTATION,  "master_service.cpp::TryVSegmentPutStart", "VSegMetadataMutation")
 PERF_KEY_DEF(MASTER_VSEG_PUT_START_ROLLBACK,           "master_service.cpp::TryVSegmentPutStart", "VSegRollback")
 PERF_KEY_DEF(UB_SEGMENT_IMPORT,              "urma_endpoint.cpp::retrieveRemoteSeg",                    "ImportSeg")
+// Appended to preserve existing numeric IDs; measures foreground submission.
+PERF_KEY_DEF(MASTER_IO_ACCESS_SUBMIT,    "master_service.cpp::RecordIoAccess", "IoAccessSubmit")

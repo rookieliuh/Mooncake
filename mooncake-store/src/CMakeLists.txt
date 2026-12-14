@@ -77,6 +77,7 @@ set(MOONCAKE_STORE_SOURCES
     task_manager.cpp
     local_hot_cache.cpp
     io_pattern/collector_impl.cpp
+    io_pattern/async_access_recorder.cpp
     io_pattern/reporter.cpp
     io_pattern/cfm_client_impl.cpp
     io_pattern/cfm_ingress.cpp

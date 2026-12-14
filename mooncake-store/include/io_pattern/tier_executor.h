@@ -6,7 +6,7 @@
 #include <utility>
 
 #include "types.h"
-#include "../types.h"
+#include "error_code.h"
 
 namespace mooncake::io_pattern {
 

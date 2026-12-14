@@ -7,7 +7,7 @@
 
 namespace mooncake::io_pattern {
 namespace {
-uint64_t NowNs() {
+uint64_t MonotonicTimeNs() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count());
@@ -86,27 +86,52 @@ void IoPatternCollectorImpl::ReportInferenceMetrics(
 
 void IoPatternCollectorImpl::RecordAccess(const std::string& key,
                                           const AccessRecord& record) {
+    RecordAccessImpl(key, record, std::nullopt);
+}
+
+uint64_t IoPatternCollectorImpl::AccessEpoch(const ObjectRef& object) const {
+    return access_epochs_[ObjectRefHash{}(object) % kEpochBuckets].load(
+        std::memory_order_acquire);
+}
+
+void IoPatternCollectorImpl::InvalidateAccess(const ObjectRef& object) {
+    access_epochs_[ObjectRefHash{}(object) % kEpochBuckets].fetch_add(
+        1, std::memory_order_release);
+}
+
+bool IoPatternCollectorImpl::RecordAccessIfCurrent(const AccessRecord& record,
+                                                   uint64_t epoch) {
+    return RecordAccessImpl(record.object.key, record, epoch);
+}
+
+bool IoPatternCollectorImpl::RecordAccessImpl(const std::string& key,
+                                              const AccessRecord& record,
+                                              std::optional<uint64_t> epoch) {
     std::lock_guard lock(mutex_);
-    if (reporter_ && !reporter_->EnqueueAccess(record)) ++dropped_;
     ObjectRef object = record.object;
     if (!key.empty()) object.key = key;
+    if (epoch && *epoch != AccessEpoch(object)) {
+        ++dropped_;
+        return false;
+    }
+    if (reporter_ && !reporter_->EnqueueAccess(record)) ++dropped_;
     if (!key_metrics_.contains(object) && config_.max_total_keys != 0 &&
         key_metrics_.size() >= config_.max_total_keys) {
         degraded_ = true;
         ++dropped_;
-        return;
+        return false;
     }
     if (!key_metrics_.contains(object) && config_.max_keys_per_tenant != 0 &&
         tenant_key_counts_[object.tenant_id] >= config_.max_keys_per_tenant) {
         ++dropped_;
-        return;
+        return false;
     }
     if (!key_metrics_.contains(object)) ++tenant_key_counts_[object.tenant_id];
     auto& value = key_metrics_[object];
     value.object = object;
     const uint64_t observed_at_ns =
         record.observed_at_ns == 0
-            ? (config_.now_ns ? config_.now_ns() : NowNs())
+            ? (config_.now_ns ? config_.now_ns() : MonotonicTimeNs())
             : record.observed_at_ns;
     auto& window = access_windows_[object];
     const uint64_t bucket_ns = std::max<uint64_t>(1, config_.access_bucket_ns);
@@ -160,6 +185,7 @@ void IoPatternCollectorImpl::RecordAccess(const std::string& key,
                                            record.block_size);
     }
     ApplyAccessWindow(object, observed_at_ns, value);
+    return true;
 }
 
 void IoPatternCollectorImpl::RecordStorageMetric(const StorageMetric& metric) {
@@ -178,7 +204,8 @@ void IoPatternCollectorImpl::RecordStorageMetric(const StorageMetric& metric) {
 
 void IoPatternCollectorImpl::MergeSnapshot(const IoPatternSnapshot& snapshot) {
     std::lock_guard lock(mutex_);
-    const uint64_t received_at_ns = config_.now_ns ? config_.now_ns() : NowNs();
+    const uint64_t received_at_ns =
+        config_.now_ns ? config_.now_ns() : MonotonicTimeNs();
     for (const auto& metrics : snapshot.keys) {
         if (!key_metrics_.contains(metrics.object) &&
             config_.max_total_keys != 0 &&
@@ -223,6 +250,7 @@ void IoPatternCollectorImpl::RecordTierEvent(const CacheEvent& event) {
         return;
     }
     std::lock_guard lock(mutex_);
+    InvalidateAccess(event.object);
     const auto it = key_metrics_.find(event.object);
     if (it == key_metrics_.end()) {
         return;
@@ -254,9 +282,10 @@ void IoPatternCollectorImpl::RecordTierEvent(const CacheEvent& event) {
 }
 
 IoPatternSnapshot IoPatternCollectorImpl::GetSnapshot() const {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     IoPatternSnapshot snapshot;
-    snapshot.generated_at_ns = config_.now_ns ? config_.now_ns() : NowNs();
+    snapshot.generated_at_ns =
+        config_.now_ns ? config_.now_ns() : MonotonicTimeNs();
     snapshot.keys.reserve(key_metrics_.size());
     for (const auto& [object, metrics] : key_metrics_) {
         auto copy = metrics;
@@ -273,6 +302,8 @@ IoPatternSnapshot IoPatternCollectorImpl::GetSnapshot() const {
         (void)key;
         snapshot.storage.push_back(metric);
     }
+    // Sorting owns only the detached copy; it must not stall producers.
+    lock.unlock();
     std::sort(snapshot.keys.begin(), snapshot.keys.end(),
               [](const KeyMetrics& a, const KeyMetrics& b) {
                   if (a.object.tenant_id != b.object.tenant_id)
@@ -283,8 +314,7 @@ IoPatternSnapshot IoPatternCollectorImpl::GetSnapshot() const {
 }
 
 uint64_t IoPatternCollectorImpl::dropped() const {
-    std::lock_guard lock(mutex_);
-    return dropped_;
+    return dropped_.load(std::memory_order_relaxed);
 }
 
 bool IoPatternCollectorImpl::degraded() const {

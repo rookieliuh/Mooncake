@@ -1965,7 +1965,7 @@ std::string MasterMetricManager::serialize_io_pattern_metrics() {
           feedback.ttft_delta);
     gauge("master_io_pattern_prefetch_accuracy",
           "Mean prefetch accuracy in the bounded feedback sample window; "
-          "samples without prefetch feedback currently contribute zero",
+          "only observed outcomes contribute; -1 means no outcome",
           feedback.prefetch_accuracy);
     gauge("master_io_pattern_feedback_samples",
           "Number of samples currently retained in the feedback window",

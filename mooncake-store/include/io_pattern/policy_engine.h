@@ -227,25 +227,39 @@ class WorkloadPolicyEngine final : public PolicyEngine {
 
     EvictionPlan PlanEviction(const PolicyContext& context, CacheTier tier,
                               uint64_t target_bytes) const override {
-        std::shared_lock lock(mutex_);
-        if (context.session_id.empty() && transition_progress_ < 1.0F) {
-            auto blended = MakeEngine(
-                workload_type_, Blend(previous_eviction_, active_eviction_,
-                                      transition_progress_));
-            return blended->PlanEviction(context, tier, target_bytes);
+        std::shared_ptr<ComposedPolicyEngine> engine;
+        {
+            std::shared_lock lock(mutex_);
+            if (context.session_id.empty() && transition_progress_ < 1.0F) {
+                engine = MakeEngine(workload_type_,
+                                    Blend(previous_eviction_, active_eviction_,
+                                          transition_progress_));
+            } else {
+                engine = SelectEngine(context);
+            }
         }
-        return SelectEngine(context)->PlanEviction(context, tier, target_bytes);
+        // Engines/ops are immutable. Reconfiguration replaces shared_ptrs, so
+        // a running calculation keeps its version without holding the lock.
+        return engine->PlanEviction(context, tier, target_bytes);
     }
     PrefetchPlan PlanPrefetch(const PolicyContext& context,
                               const TraceHistory& trace) const override {
-        std::shared_lock lock(mutex_);
-        return SelectEngine(context)->PlanPrefetch(context, trace);
+        std::shared_ptr<ComposedPolicyEngine> engine;
+        {
+            std::shared_lock lock(mutex_);
+            engine = SelectEngine(context);
+        }
+        return engine->PlanPrefetch(context, trace);
     }
     AdmissionResult DecideAdmission(const ObjectRef& object,
                                     CacheTier tier,
                                     const PolicyContext& context) const override {
-        std::shared_lock lock(mutex_);
-        return SelectEngine(context)->DecideAdmission(object, tier, context);
+        std::shared_ptr<ComposedPolicyEngine> engine;
+        {
+            std::shared_lock lock(mutex_);
+            engine = SelectEngine(context);
+        }
+        return engine->DecideAdmission(object, tier, context);
     }
 
    private:

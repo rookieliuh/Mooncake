@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #include "io_pattern/types.h"
-#include "../types.h"
+#include "error_code.h"
 
 namespace mooncake::io_pattern {
 

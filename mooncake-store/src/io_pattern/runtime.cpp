@@ -57,14 +57,30 @@ IoPatternRuntime::IoPatternRuntime(Handlers handlers, Config config)
         std::make_shared<LegacyEvictionOps>(std::move(legacy_strategy)),
         nullptr, std::make_shared<PrefixMatchAdmissionOps>());
     policy_ = std::make_shared<DegradingPolicyEngine>(workload_policy_, fallback);
-    admission_worker_ = std::thread(&IoPatternRuntime::AdmissionWorker, this);
-    if (config_.report_driven_execution) {
-        report_worker_ =
-            std::thread(&IoPatternRuntime::ReportDrivenWorker, this);
+    try {
+        admission_worker_ =
+            std::thread(&IoPatternRuntime::AdmissionWorker, this);
+        if (config_.report_driven_execution) {
+            report_worker_ =
+                std::thread(&IoPatternRuntime::ReportDrivenWorker, this);
+        }
+        if (config_.enable_async_access) {
+            async_access_ = std::make_unique<AsyncAccessRecorder>(
+                config_.async_access,
+                [this](AsyncAccessRecorder::Event&& event) {
+                    ProcessAccess(std::move(event));
+                });
+        }
+    } catch (...) {
+        StopWorkers();
+        throw;
     }
 }
 
-IoPatternRuntime::~IoPatternRuntime() {
+IoPatternRuntime::~IoPatternRuntime() { StopWorkers(); }
+
+void IoPatternRuntime::StopWorkers() {
+    if (async_access_) async_access_->Stop();
     {
         std::lock_guard lock(admission_mutex_);
         admission_stopping_ = true;
@@ -97,6 +113,61 @@ void IoPatternRuntime::ReportInferenceMetrics(const InferenceMetrics& metrics) {
 
 void IoPatternRuntime::RecordAccess(const std::string& key,
                                     const AccessRecord& record) {
+    if (record.observed_at_ns == 0) {
+        auto stamped = record;
+        stamped.observed_at_ns = ObservationTimeNs();
+        RecordAccessImpl(key, stamped, std::nullopt);
+        return;
+    }
+    RecordAccessImpl(key, record, std::nullopt);
+}
+
+uint64_t IoPatternRuntime::ObservationTimeNs() const {
+    if (config_.collector.now_ns) return config_.collector.now_ns();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+void IoPatternRuntime::ProcessAccess(AsyncAccessRecorder::Event event) {
+    if (!event.access.observed_at_ns)
+        event.access.observed_at_ns = ObservationTimeNs();
+    if (RecordAccessImpl(event.access.object.key, event.access, event.epoch) &&
+        event.admission && event.epoch == AccessEpoch(event.access.object)) {
+        ScheduleAdmission(std::move(event.access.object), CacheTier::kL1Host);
+    }
+}
+
+uint64_t IoPatternRuntime::AccessEpoch(const ObjectRef& object) const {
+    return collector_->AccessEpoch(object);
+}
+
+void IoPatternRuntime::InvalidateAccess(const ObjectRef& object) {
+    collector_->InvalidateAccess(object);
+}
+
+bool IoPatternRuntime::TryRecordAccess(AccessRecord record, uint64_t epoch,
+                                       bool admission) {
+    if (!record.observed_at_ns) record.observed_at_ns = ObservationTimeNs();
+    return async_access_ &&
+           async_access_->TryRecord({.access = std::move(record),
+                                     .epoch = epoch,
+                                     .admission = admission});
+}
+
+bool IoPatternRuntime::WaitForAccessIdle(std::chrono::milliseconds timeout) {
+    return !async_access_ || async_access_->WaitIdle(timeout);
+}
+
+AsyncAccessRecorder::Stats IoPatternRuntime::AccessStats() const {
+    return async_access_ ? async_access_->Snapshot()
+                         : AsyncAccessRecorder::Stats{};
+}
+
+bool IoPatternRuntime::RecordAccessImpl(const std::string& key,
+                                        const AccessRecord& record,
+                                        std::optional<uint64_t> epoch) {
     const auto start = std::chrono::steady_clock::now();
     // 锁分段打点：每段 Start/End 包住整次调用（含锁获取）。详见
     // mooncake_perf_points.def 中 MASTER_IO_* 的注释。
@@ -112,7 +183,14 @@ void IoPatternRuntime::RecordAccess(const std::string& key,
         SpDiag::PerfPoint pt(PerfKey::MASTER_IO_COLLECTOR_RECORD,
                              SpDiag::PerfLevel::SUB_SYSTEM);
         pt.Start();
-        collector_->RecordAccess(key, record);
+        if (epoch) {
+            if (!collector_->RecordAccessIfCurrent(record, *epoch)) {
+                pt.End(0);
+                return false;
+            }
+        } else {
+            collector_->RecordAccess(key, record);
+        }
         pt.End(0);
     }
     {
@@ -145,12 +223,19 @@ void IoPatternRuntime::RecordAccess(const std::string& key,
         std::lock_guard lock(feedback_state_mutex_);
         ++feedback_accesses_;
         feedback_hits_ += record.is_hit;
-        ObjectRef object = record.object;
-        if (!key.empty()) object.key = key;
-        if (pending_prefetches_.erase(object) != 0) {
-            feedback.prefetch_accuracy = record.is_hit ? 1.0F : 0.0F;
-            has_feedback = true;
-            if (!record.is_hit) observability_.RecordFalsePositive();
+        if (record.operation == IoOperation::kGet &&
+            !pending_prefetches_.empty()) {
+            const auto pending =
+                key.empty() || key == record.object.key
+                    ? pending_prefetches_.find(record.object)
+                    : pending_prefetches_.find({record.object.tenant_id, key});
+            if (pending != pending_prefetches_.end() &&
+                record.observed_at_ns > pending->second) {
+                pending_prefetches_.erase(pending);
+                feedback.prefetch_accuracy = record.is_hit ? 1.0F : 0.0F;
+                has_feedback = true;
+                if (!record.is_hit) observability_.RecordFalsePositive();
+            }
         }
         // A completed 64-access window is a stable, bounded source of actual
         // hit-rate deltas. TTFT remains supplied by the inference bridge via
@@ -173,6 +258,7 @@ void IoPatternRuntime::RecordAccess(const std::string& key,
         RecordFeedback(feedback);
         pt.End(0);
     }
+    return true;
 }
 
 void IoPatternRuntime::RecordStorageMetric(const StorageMetric& metric) {
@@ -267,10 +353,16 @@ PolicyExecutionStatus IoPatternRuntime::CommitPolicy(PlannedPolicy& planned) {
     bool has_feedback = false;
     {
         std::lock_guard lock(feedback_state_mutex_);
-        for (const auto& candidate : result.prefetch.candidates) {
-            if (config_.max_pending_prefetches == 0 ||
-                pending_prefetches_.size() < config_.max_pending_prefetches) {
-                pending_prefetches_.insert(candidate.object);
+        if (!result.prefetch.candidates.empty() &&
+            status.prefetch == ErrorCode::OK) {
+            const auto submitted_at_ns = ObservationTimeNs();
+            for (const auto& candidate : result.prefetch.candidates) {
+                if (config_.max_pending_prefetches == 0 ||
+                    pending_prefetches_.size() <
+                        config_.max_pending_prefetches) {
+                    pending_prefetches_.try_emplace(candidate.object,
+                                                    submitted_at_ns);
+                }
             }
         }
         if (!result.prefetch.candidates.empty() &&
@@ -300,9 +392,11 @@ PolicyResult IoPatternRuntime::Plan(
 IoPatternRuntime::PlannedPolicy IoPatternRuntime::BuildPolicy(
     CacheTier eviction_tier, uint64_t eviction_bytes, const TraceHistory& trace,
     const std::vector<ObjectRef>& admissions, const std::string& session_id,
-    uint64_t min_idle_time_us, bool tier_down) {
+    uint64_t min_idle_time_us, bool tier_down,
+    std::optional<IoPatternSnapshot> snapshot) {
     PlannedPolicy planned;
-    planned.snapshot = collector_->GetSnapshot();
+    planned.snapshot =
+        snapshot ? std::move(*snapshot) : collector_->GetSnapshot();
     const auto start = std::chrono::steady_clock::now();
     const auto analysis =
         AnalyzeWithinBudget(planned.snapshot, planned.analysis_degraded);
@@ -315,13 +409,16 @@ IoPatternRuntime::PlannedPolicy IoPatternRuntime::BuildPolicy(
     workload_policy_->SetWorkloadType(analysis.workload_type);
     workload_policy_->SetSessionWorkloads(analysis.sessions);
     workload_policy_->AdvanceTransitionWindow();
-    planned.result = policy_->ExecutePolicy(
-        PolicyContext{.snapshot = planned.snapshot,
-                      .analysis = analysis,
-                      .session_id = session_id,
-                      .min_idle_time_us = min_idle_time_us,
-                      .tier_down = tier_down},
-        eviction_tier, eviction_bytes, CacheTier::kL1Host, trace, admissions);
+    PolicyContext context{.snapshot = std::move(planned.snapshot),
+                          .analysis = analysis,
+                          .session_id = session_id,
+                          .min_idle_time_us = min_idle_time_us,
+                          .tier_down = tier_down};
+    context.BuildIndexes();
+    planned.result =
+        policy_->ExecutePolicy(context, eviction_tier, eviction_bytes,
+                               CacheTier::kL1Host, trace, admissions);
+    planned.snapshot = std::move(context.snapshot);
     planned.result.degraded =
         planned.result.degraded || collector_->degraded() ||
         planned.analysis_degraded ||
@@ -596,9 +693,9 @@ void IoPatternRuntime::RunReportDrivenCycle(bool allow_pressure) {
     const auto admissions = DeriveAdmissionCandidates(snapshot);
     report.admission_candidates = admissions.size();
 
-    auto planned = BuildPolicy(eviction_tier, eviction_bytes, trace,
-                               admissions, "report-driven",
-                               cold_idle_threshold_us, tier_down);
+    auto planned = BuildPolicy(eviction_tier, eviction_bytes, trace, admissions,
+                               "report-driven", cold_idle_threshold_us,
+                               tier_down, std::move(snapshot));
     report.analysis_elapsed_us = planned.analysis_elapsed_us;
     const auto& result = planned.result;
     report.eviction_candidates = result.eviction.candidates.size();
@@ -650,19 +747,17 @@ bool IoPatternRuntime::ScheduleAdmission(ObjectRef object, CacheTier target_tier
 
 void IoPatternRuntime::AdmissionWorker() {
     while (true) {
-        PendingAdmission pending;
+        std::deque<PendingAdmission> batch;
         {
             std::unique_lock lock(admission_mutex_);
             admission_condition_.wait(lock, [this] {
                 return admission_stopping_ || !pending_admissions_.empty();
             });
             if (admission_stopping_) return;
-            pending = std::move(pending_admissions_.front());
-            pending_admissions_.pop_front();
+            batch.swap(pending_admissions_);
         }
         try {
-            ExecuteAdmission(pending.object, pending.target_tier,
-                             pending.session_id);
+            ExecuteAdmissions(batch);
         } catch (...) {
             policy_->RecordFailure();
             observability_.RecordDegrade();
@@ -670,28 +765,28 @@ void IoPatternRuntime::AdmissionWorker() {
     }
 }
 
-ErrorCode IoPatternRuntime::ExecuteAdmission(const ObjectRef& object,
-                                             CacheTier target_tier,
-                                             const std::string& session_id) {
-    const auto snapshot = collector_->GetSnapshot();
+void IoPatternRuntime::ExecuteAdmissions(
+    const std::deque<PendingAdmission>& batch) {
+    if (batch.empty()) return;
+    PolicyContext context{.snapshot = collector_->GetSnapshot()};
     bool analysis_degraded = false;
-    const auto analysis = AnalyzeWithinBudget(snapshot, analysis_degraded);
-    workload_policy_->SetWorkloadType(analysis.workload_type);
-    workload_policy_->SetSessionWorkloads(analysis.sessions);
-    const auto admission = policy_->DecideAdmission(
-        object, target_tier,
-        PolicyContext{.snapshot = snapshot,
-                      .analysis = analysis,
-                      .session_id = session_id});
+    context.analysis = AnalyzeWithinBudget(context.snapshot, analysis_degraded);
+    context.BuildIndexes();
+    workload_policy_->SetWorkloadType(context.analysis.workload_type);
+    workload_policy_->SetSessionWorkloads(context.analysis.sessions);
     PolicyResult result;
-    result.admissions.push_back(admission);
+    result.admissions.reserve(batch.size());
+    for (const auto& pending : batch) {
+        context.session_id = pending.session_id;
+        result.admissions.push_back(policy_->DecideAdmission(
+            pending.object, pending.target_tier, context));
+    }
     auto status = executor_.Execute(result);
     if (analysis_degraded) status.degraded = true;
-    const auto code = status.admissions.empty() ? ErrorCode::OK
-                                                 : status.admissions.front();
-    if (IsPolicyFailure(code) || status.degraded)
+    if (status.degraded ||
+        std::any_of(status.admissions.begin(), status.admissions.end(),
+                    IsPolicyFailure))
         observability_.RecordDegrade();
-    return code;
 }
 
 void IoPatternRuntime::RecordFeedback(PolicyFeedbackSample sample) {
@@ -722,7 +817,15 @@ IoPatternObservabilitySnapshot IoPatternRuntime::ObservabilitySnapshot(
                              std::chrono::steady_clock::now() - started_at_)
                              .count();
     }
-    return observability_.Snapshot(window_seconds);
+    auto result = observability_.Snapshot(window_seconds);
+    // Read cumulative counters directly: subtracting before/after counters in
+    // overlapping producers double-counted another producer's drops.
+    result.report_drop_count = collector_->dropped();
+    if (async_access_) {
+        const auto stats = async_access_->Snapshot();
+        result.report_drop_count += stats.dropped + stats.failed;
+    }
+    return result;
 }
 
 bool IoPatternRuntime::degraded() const {

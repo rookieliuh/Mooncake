@@ -1,6 +1,9 @@
 #pragma once
 
 #include <deque>
+#include <atomic>
+#include <array>
+#include <optional>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -33,6 +36,14 @@ class IoPatternCollectorImpl final : public IoPatternCollector {
     void ReportInferenceMetrics(const InferenceMetrics& metrics) override;
     void RecordAccess(const std::string& key,
                       const AccessRecord& record) override;
+    // Capture while reading authoritative metadata, before releasing its lock.
+    uint64_t AccessEpoch(const ObjectRef& object) const;
+    // Metadata deletion can invalidate queued observations without waiting for
+    // the collector lock. Previously aggregated heat remains advisory history.
+    void InvalidateAccess(const ObjectRef& object);
+    // Reject observations overtaken by an authoritative tier event. Epochs are
+    // hashed/bounded: collisions may drop advisory data, never revive a tier.
+    bool RecordAccessIfCurrent(const AccessRecord& record, uint64_t epoch);
     void RecordStorageMetric(const StorageMetric& metric) override;
     // Ingests a CFM snapshot without replaying it through the asynchronous
     // reporter. The sender is already the reporting side of that pipeline.
@@ -50,6 +61,10 @@ class IoPatternCollectorImpl final : public IoPatternCollector {
     void StopReports();
 
    private:
+    bool RecordAccessImpl(const std::string& key, const AccessRecord& record,
+                          std::optional<uint64_t> epoch);
+    static constexpr size_t kEpochBuckets = 256;
+    std::array<std::atomic<uint64_t>, kEpochBuckets> access_epochs_{};
     struct StorageMetricKey {
         std::string source_id;
         CacheTier tier{CacheTier::kL2Segment};
@@ -75,7 +90,7 @@ class IoPatternCollectorImpl final : public IoPatternCollector {
     mutable std::mutex mutex_;
     Config config_;
     std::shared_ptr<IoPatternReporter> reporter_;
-    uint64_t dropped_{0};
+    std::atomic<uint64_t> dropped_{0};
     bool degraded_{false};
     std::unordered_map<ObjectRef, KeyMetrics, ObjectRefHash> key_metrics_;
     std::unordered_map<ObjectRef, std::deque<AccessWindowBucket>, ObjectRefHash>

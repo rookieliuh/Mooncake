@@ -183,8 +183,11 @@ struct MasterConfig {
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts. Master access sampling: disabled, sync (diagnostic), or async.
+    std::string io_pattern_access_mode = "async";
+    uint32_t io_pattern_access_queue_capacity = 4096;
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     // Max promotion tasks PromotionObjectHeartbeat returns to a single
@@ -335,8 +338,11 @@ class MasterServiceSupervisorConfig {
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts. Master access sampling: disabled, sync (diagnostic), or async.
+    std::string io_pattern_access_mode = "async";
+    uint32_t io_pattern_access_queue_capacity = 4096;
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     uint32_t promotion_max_per_heartbeat = 1;
@@ -409,6 +415,9 @@ class MasterServiceSupervisorConfig {
         promotion_queue_limit = config.promotion_queue_limit;
         io_pattern_tier_down_bytes_per_cycle =
             config.io_pattern_tier_down_bytes_per_cycle;
+        io_pattern_access_mode = config.io_pattern_access_mode;
+        io_pattern_access_queue_capacity =
+            config.io_pattern_access_queue_capacity;
         io_pattern_admission_frequency_threshold =
             config.io_pattern_admission_frequency_threshold;
         io_pattern_admission_watermark_ratio =
@@ -627,8 +636,11 @@ class WrappedMasterServiceConfig {
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts. Master access sampling: disabled, sync (diagnostic), or async.
+    std::string io_pattern_access_mode = "async";
+    uint32_t io_pattern_access_queue_capacity = 4096;
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     uint32_t promotion_max_per_heartbeat = 1;
@@ -752,6 +764,9 @@ class WrappedMasterServiceConfig {
         promotion_queue_limit = config.promotion_queue_limit;
         io_pattern_tier_down_bytes_per_cycle =
             config.io_pattern_tier_down_bytes_per_cycle;
+        io_pattern_access_mode = config.io_pattern_access_mode;
+        io_pattern_access_queue_capacity =
+            config.io_pattern_access_queue_capacity;
         io_pattern_admission_frequency_threshold =
             config.io_pattern_admission_frequency_threshold;
         io_pattern_admission_watermark_ratio =
@@ -886,6 +901,9 @@ class WrappedMasterServiceConfig {
         promotion_queue_limit = config.promotion_queue_limit;
         io_pattern_tier_down_bytes_per_cycle =
             config.io_pattern_tier_down_bytes_per_cycle;
+        io_pattern_access_mode = config.io_pattern_access_mode;
+        io_pattern_access_queue_capacity =
+            config.io_pattern_access_queue_capacity;
         io_pattern_admission_frequency_threshold =
             config.io_pattern_admission_frequency_threshold;
         io_pattern_admission_watermark_ratio =
@@ -1362,8 +1380,11 @@ class MasterServiceConfig {
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts. Master access sampling: disabled, sync (diagnostic), or async.
+    std::string io_pattern_access_mode = "async";
+    uint32_t io_pattern_access_queue_capacity = 4096;
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     uint32_t promotion_max_per_heartbeat = 1;
@@ -1483,6 +1504,9 @@ class MasterServiceConfig {
         promotion_queue_limit = config.promotion_queue_limit;
         io_pattern_tier_down_bytes_per_cycle =
             config.io_pattern_tier_down_bytes_per_cycle;
+        io_pattern_access_mode = config.io_pattern_access_mode;
+        io_pattern_access_queue_capacity =
+            config.io_pattern_access_queue_capacity;
         io_pattern_admission_frequency_threshold =
             config.io_pattern_admission_frequency_threshold;
         io_pattern_admission_watermark_ratio =
