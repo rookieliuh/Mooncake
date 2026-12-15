@@ -184,7 +184,6 @@ bool IoPatternCollectorImpl::RecordAccessImpl(const std::string& key,
         value.write_object_size = std::max(value.write_object_size,
                                            record.block_size);
     }
-    ApplyAccessWindow(object, observed_at_ns, value);
     return true;
 }
 
