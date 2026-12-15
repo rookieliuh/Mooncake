@@ -649,8 +649,15 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     ASSERT_EQ(metrics.get_batch_exist_key_failed_items(), 0);
 
     // Test BatchGetReplicaList again (should all succeed now)
+    // Sampling must never issue a second lookup. Run with both 0 and 1 in
+    // separate processes as the log sample rate is cached on first use.
+    const auto hit_bytes_before = metrics.get_mem_cache_hit_bytes();
+    const auto expected_hit_bytes = static_cast<int64_t>(
+        value_lengths[0] + value_lengths[1] + value_lengths[2]);
     auto batch_get_replica_result2 = service_.BatchGetReplicaList(keys);
     ASSERT_EQ(batch_get_replica_result2.size(), 3);
+    EXPECT_EQ(metrics.get_mem_cache_hit_bytes() - hit_bytes_before,
+              expected_hit_bytes);
     ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 2);
     ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 0);
     ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
@@ -671,6 +678,11 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     value_lengths.push_back(512);
     auto batch_get_replica_result3 = service_.BatchGetReplicaList(keys);
     ASSERT_EQ(batch_get_replica_result3.size(), 4);
+    EXPECT_EQ(metrics.get_mem_cache_hit_bytes() - hit_bytes_before,
+              2 * expected_hit_bytes);
+    ASSERT_FALSE(batch_get_replica_result3.back().has_value());
+    EXPECT_EQ(batch_get_replica_result3.back().error(),
+              ErrorCode::OBJECT_NOT_FOUND);
     ASSERT_EQ(metrics.get_batch_get_replica_list_requests(), 3);
     ASSERT_EQ(metrics.get_batch_get_replica_list_partial_successes(), 1);
     ASSERT_EQ(metrics.get_batch_get_replica_list_failures(), 1);
