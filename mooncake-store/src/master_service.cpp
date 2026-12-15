@@ -7490,13 +7490,12 @@ io_pattern::AccessObservation MasterService::GetObservation(
     return event;
 }
 
-void MasterService::RecordIoAccess(io_pattern::AccessObservation event) {
+void MasterService::RecordIoAccess(io_pattern::AccessObservation&& event) {
     SpDiag::PerfPoint pt(PerfKey::MASTER_IO_ACCESS_SUBMIT,
                          SpDiag::PerfLevel::SUB_SYSTEM);
     pt.Start();
     if (io_access_mode_ == IoAccessMode::kAsync) {
-        io_pattern_runtime_->TryRecordAccess(std::move(event.access),
-                                             event.epoch, event.admission);
+        io_pattern_runtime_->TryRecordObservation(std::move(event));
     } else {
         io_pattern_runtime_->ProcessAccess(std::move(event));
     }
@@ -7992,7 +7991,11 @@ MasterService::BatchGetReplicaListLocal(const std::vector<std::string>& keys,
     SpDiag::PerfPoint pt_io_record(PerfKey::MASTER_GET_IO_RECORD,
                                    SpDiag::PerfLevel::SUB_SYSTEM);
     pt_io_record.Start();
-    for (auto& event : io_events) RecordIoAccess(std::move(event));
+    if (io_access_mode_ == IoAccessMode::kAsync) {
+        io_pattern_runtime_->TryRecordBatch(std::move(io_events));
+    } else {
+        for (auto& event : io_events) RecordIoAccess(std::move(event));
+    }
     pt_io_record.End(0);
 
     return results;
@@ -12828,7 +12831,9 @@ void MasterService::EvictionThreadFunc() {
                       << " dropped=" << stats.dropped
                       << " failed=" << stats.failed
                       << " pending=" << stats.pending
-                      << " report_drops=" << obs.report_drop_count;
+                      << " report_drops=" << obs.report_drop_count
+                      << " contended=" << stats.contended
+                      << " full=" << stats.full << " stopped=" << stats.stopped;
             next_io_log =
                 std::chrono::steady_clock::now() + std::chrono::seconds(30);
         }

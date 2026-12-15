@@ -33,3 +33,8 @@ target_include_directories(
 target_link_libraries(io_pattern_core_test PRIVATE Threads::Threads)
 enable_testing()
 add_test(NAME io_pattern_core_test COMMAND io_pattern_core_test)
+
+add_executable(recorder_bench recorder_bench.cpp
+                              ${STORE}/src/io_pattern/async_access_recorder.cpp)
+target_include_directories(recorder_bench PRIVATE "${STORE}/include")
+target_link_libraries(recorder_bench PRIVATE Threads::Threads)

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace mooncake::io_pattern {
@@ -28,102 +29,180 @@ AsyncAccessRecorder::AsyncAccessRecorder(Config config, Sink sink)
 AsyncAccessRecorder::~AsyncAccessRecorder() { Stop(); }
 
 bool AsyncAccessRecorder::TryRecord(Event event) {
+    const auto depth = TryPublish(event);
+    if (depth != 0) MaybeWake(depth);
+    return depth != 0;
+}
+
+size_t AsyncAccessRecorder::TryRecordBatch(std::vector<Event>&& events) {
+    size_t accepted = 0;
+    size_t published = 0;
+    size_t max_depth = 0;
+    for (auto& event : events) {
+        const auto depth = TryPublish(event);
+        if (!depth) continue;
+        ++accepted;
+        max_depth = std::max(max_depth, depth);
+        // Large RPCs can exceed the entire ring. Wake in chunks rather than
+        // waiting for the end of the request or notifying for every key.
+        if (++published == wake_threshold_) {
+            MaybeWake(published);
+            published = 0;
+            max_depth = 0;
+        }
+    }
+    if (max_depth != 0) MaybeWake(max_depth);
+    return accepted;
+}
+
+// Return the approximate shard depth after publication, or zero on rejection.
+size_t AsyncAccessRecorder::TryPublish(Event& event) {
     auto& shard =
         *shards_[ObjectRefHash{}(event.access.object) % shards_.size()];
-    std::unique_lock lock(shard.mutex, std::try_to_lock);
-    if (!lock.owns_lock() || stopping_.load(std::memory_order_acquire) ||
-        shard.size == shard.slots.size()) {
-        dropped_.fetch_add(1, std::memory_order_relaxed);
-        return false;
+    if (stopping_.load(std::memory_order_acquire)) {
+        shard.stopped.fetch_add(1, std::memory_order_relaxed);
+        return 0;
     }
-    const size_t tail = (shard.head + shard.size) % shard.slots.size();
-    shard.slots[tail].emplace(std::move(event));
-    ++shard.size;
-    const auto pending = pending_.fetch_add(1, std::memory_order_release) + 1;
-    accepted_.fetch_add(1, std::memory_order_relaxed);
-    lock.unlock();
-    if (pending == wake_threshold_ ||
-        (pending == 1 && wake_on_first_.load(std::memory_order_acquire)))
+    const auto capacity = shard.slots.size();
+    auto ticket = shard.tail.load(std::memory_order_relaxed);
+    // Never wait on a preempted producer. A successful reservation must
+    // publish without throwing, or it would leave a permanent hole in FIFO.
+    static_assert(std::is_nothrow_move_assignable_v<Event>);
+    constexpr unsigned kMaxAttempts = 8;
+    for (unsigned attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        const auto head = shard.head.load(std::memory_order_acquire);
+        if (ticket < head) {
+            ticket = shard.tail.load(std::memory_order_relaxed);
+            continue;
+        }
+        if (ticket - head >= capacity) {
+            shard.full.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        if (!shard.tail.compare_exchange_strong(ticket, ticket + 1,
+                                                std::memory_order_relaxed))
+            continue;
+        auto& slot = shard.slots[ticket % capacity];
+        slot.event = std::move(event);
+        slot.ready.store(true, std::memory_order_release);
+        return static_cast<size_t>(ticket - head + 1);
+    }
+    shard.contended.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+void AsyncAccessRecorder::MaybeWake(size_t depth) {
+    auto threshold = wake_after_.load(std::memory_order_relaxed);
+    if (threshold && depth >= threshold &&
+        wake_after_.compare_exchange_strong(threshold, 0,
+                                            std::memory_order_relaxed))
         wake_.notify_one();
-    return true;
+}
+
+bool AsyncAccessRecorder::HasReadyEvent() const {
+    for (const auto& shard : shards_) {
+        const auto head = shard->head.load(std::memory_order_relaxed);
+        if (shard->slots[head % shard->slots.size()].ready.load(
+                std::memory_order_acquire))
+            return true;
+    }
+    return false;
 }
 
 bool AsyncAccessRecorder::WaitIdle(std::chrono::milliseconds timeout) {
     std::unique_lock lock(wake_mutex_);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    // Producers deliberately do not acquire wake_mutex_. A bounded timed wait
-    // also covers a notification racing the predicate-to-sleep transition.
-    while (pending_.load(std::memory_order_acquire) != 0) {
-        if (std::chrono::steady_clock::now() >= deadline) return false;
-        wake_.wait_until(lock,
-                         std::min(deadline, std::chrono::steady_clock::now() +
-                                                std::chrono::milliseconds(10)));
-    }
-    return true;
+    // Producers have stopped. A final partial batch must not have to reach
+    // the coalescing threshold or wait for the next timer tick.
+    wake_.notify_one();
+    return idle_.wait_until(lock, deadline,
+                            [this] { return Snapshot().pending == 0; });
 }
 
 void AsyncAccessRecorder::Stop() {
-    stopping_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(wake_mutex_);
+        stopping_.store(true, std::memory_order_release);
+    }
     wake_.notify_all();
     if (worker_.joinable()) worker_.join();
 }
 
 AsyncAccessRecorder::Stats AsyncAccessRecorder::Snapshot() const {
-    return {.accepted = accepted_.load(std::memory_order_relaxed),
-            .processed = processed_.load(std::memory_order_relaxed),
-            .dropped = dropped_.load(std::memory_order_relaxed),
-            .failed = failed_.load(std::memory_order_relaxed),
-            .pending = pending_.load(std::memory_order_acquire)};
+    // Read completions first. Each completion happens after reservation and
+    // publication, so the subsequent tail sum includes every completed ticket.
+    Stats stats;
+    stats.processed = processed_.load(std::memory_order_acquire);
+    stats.failed = failed_.load(std::memory_order_acquire);
+    for (const auto& shard : shards_) {
+        stats.accepted += shard->tail.load(std::memory_order_relaxed);
+        stats.contended += shard->contended.load(std::memory_order_relaxed);
+        stats.full += shard->full.load(std::memory_order_relaxed);
+        stats.stopped += shard->stopped.load(std::memory_order_relaxed);
+    }
+    stats.dropped = stats.contended + stats.full + stats.stopped;
+    stats.pending = stats.accepted - stats.processed - stats.failed;
+    return stats;
 }
 
 void AsyncAccessRecorder::Run() {
     std::vector<Event> batch;
     batch.reserve(config_.batch_size);
     size_t next_shard = 0;
+    uint64_t processed = 0, failed = 0;
     bool cold = true;
     while (true) {
-        if (pending_.load(std::memory_order_acquire) == 0) {
-            std::unique_lock lock(wake_mutex_);
-            wake_on_first_.store(cold, std::memory_order_release);
-            wake_.wait_for(
-                lock, std::chrono::milliseconds(cold ? 10 : 1), [this, cold] {
-                    return stopping_.load(std::memory_order_acquire) ||
-                           pending_.load(std::memory_order_acquire) >=
-                               (cold ? 1 : wake_threshold_);
-                });
-            wake_on_first_.store(false, std::memory_order_release);
-            const bool stopping = stopping_.load(std::memory_order_acquire);
-            if (pending_.load(std::memory_order_acquire) == 0) {
-                if (stopping) return;
-                cold = true;
-                continue;
-            }
-        }
-        cold = false;
+        // Stop is called after producer shutdown. Always do a final scan
+        // after observing it, including publications racing the prior scan.
+        const bool stopping = stopping_.load(std::memory_order_acquire);
         batch.clear();
         for (size_t n = 0;
              n < shards_.size() && batch.size() < config_.batch_size; ++n) {
             auto& shard = *shards_[next_shard];
             next_shard = (next_shard + 1) % shards_.size();
-            std::lock_guard lock(shard.mutex);
-            while (shard.size != 0 && batch.size() < config_.batch_size) {
-                batch.push_back(std::move(*shard.slots[shard.head]));
-                shard.slots[shard.head].reset();
-                shard.head = (shard.head + 1) % shard.slots.size();
-                --shard.size;
+            const auto first = shard.head.load(std::memory_order_relaxed);
+            auto head = first;
+            while (batch.size() < config_.batch_size) {
+                auto& slot = shard.slots[head % shard.slots.size()];
+                // A producer can publish a later ticket first. Don't skip
+                // the gap or spin on it. Other shards can still make progress.
+                if (!slot.ready.load(std::memory_order_acquire)) break;
+                batch.push_back(std::move(slot.event));
+                slot.ready.store(false, std::memory_order_relaxed);
+                ++head;
             }
+            // Release storage only after all moves from these slots finish.
+            if (head != first)
+                shard.head.store(head, std::memory_order_release);
         }
+        if (batch.empty()) {
+            std::unique_lock lock(wake_mutex_);
+            idle_.notify_all();
+            if (stopping) return;
+            wake_after_.store(cold ? 1 : wake_threshold_,
+                              std::memory_order_relaxed);
+            // Arm before checking the front slots again. A bounded wait also
+            // covers a notify racing the transition into sleep. Producers
+            // never take wake_mutex_ or access a consumer-owned batch.
+            wake_.wait_for(
+                lock, std::chrono::milliseconds(cold ? 10 : 1), [this] {
+                    return stopping_.load(std::memory_order_acquire) ||
+                           HasReadyEvent();
+                });
+            wake_after_.store(0, std::memory_order_relaxed);
+            cold = true;
+            continue;
+        }
+        cold = false;
         for (auto& event : batch) {
             try {
                 sink_(std::move(event));
-                processed_.fetch_add(1, std::memory_order_relaxed);
+                processed_.store(++processed, std::memory_order_release);
             } catch (...) {
                 // An advisory statistics failure must not terminate Master.
-                failed_.fetch_add(1, std::memory_order_relaxed);
+                failed_.store(++failed, std::memory_order_release);
             }
-            pending_.fetch_sub(1, std::memory_order_release);
         }
-        if (pending_.load(std::memory_order_acquire) == 0) wake_.notify_all();
     }
 }
 

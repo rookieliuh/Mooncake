@@ -54,12 +54,12 @@ void QueueBoundAndDrain() {
     const auto initial_drops = queue.Snapshot().dropped;
     // Capture failures before releasing the worker, so a failed check cannot
     // deadlock the queue's draining destructor during stack unwinding.
-    bool filled = true;
-    for (int i = 0; i < 4; ++i) filled &= queue.TryRecord({.access = Access()});
-    const bool rejected = !queue.TryRecord({.access = Access()});
+    std::vector<AccessObservation> events(5, {.access = Access()});
+    const auto filled = queue.TryRecordBatch(std::move(events));
+    const auto blocked = queue.Snapshot();
     const bool busy = !queue.WaitIdle(10ms);
     release.set_value();
-    CHECK(filled && rejected && busy);
+    CHECK(filled == 4 && blocked.full == 1 && blocked.pending == 5 && busy);
     CHECK(queue.WaitIdle(5s));
     queue.Stop();
     CHECK(!queue.TryRecord({.access = Access()}));
@@ -67,6 +67,7 @@ void QueueBoundAndDrain() {
     CHECK(stats.accepted == 5 && stats.processed == 5);
     CHECK(stats.dropped == initial_drops + 2 && stats.pending == 0 &&
           stats.failed == 0);
+    CHECK(stats.full == 1 && stats.stopped == 1 && stats.contended == 0);
 }
 
 void QueueConcurrentAccountingAndOrdering() {
@@ -97,6 +98,70 @@ void QueueConcurrentAccountingAndOrdering() {
     CHECK(stats.accepted > 0);
     CHECK(stats.accepted + stats.dropped == producers * attempts);
     CHECK(stats.processed == stats.accepted && stats.pending == 0);
+    CHECK(stats.dropped == stats.contended + stats.full && stats.stopped == 0);
+}
+
+void QueueSharedShardIntegrity() {
+    // Several writers repeatedly wrap a non-power-of-two ring. Each ticket
+    // we accepted must appear exactly once, even with long non-SSO strings.
+    constexpr int writers = 8, per_writer = 4000;
+    std::vector<std::vector<uint64_t>> sent(writers), seen(writers);
+    const std::string key(100, 'k');
+    AsyncAccessRecorder queue(
+        {.capacity = 31, .shards = 1, .batch_size = 7},
+        [&](AccessObservation&& event) {
+            CHECK(event.access.object.key == key);
+            seen.at(event.epoch).push_back(event.access.latency_us);
+        });
+    std::vector<std::thread> threads;
+    std::atomic<bool> valid{true};
+    for (int i = 0; i < writers; ++i) {
+        threads.emplace_back([&, i] {
+            for (int n = 0; n < per_writer; ++n) {
+                auto record = Access(key);
+                record.latency_us = n;
+                if (queue.TryRecord({.access = std::move(record),
+                                     .epoch = static_cast<uint64_t>(i)}))
+                    sent[i].push_back(n);
+                if (n % 64 == 0) {
+                    const auto s = queue.Snapshot();
+                    if (s.pending > s.accepted || s.processed > s.accepted)
+                        valid = false;
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    queue.Stop();
+    const auto stats = queue.Snapshot();
+    CHECK(valid && sent == seen && stats.accepted > 0);
+    CHECK(stats.pending == 0 && stats.failed == 0);
+    CHECK(stats.processed == stats.accepted);
+    CHECK(stats.accepted + stats.full + stats.contended ==
+          writers * per_writer);
+}
+
+void QueueReuseAndFailures() {
+    uint64_t next = 0;
+    bool ordered = true;
+    AsyncAccessRecorder queue({.capacity = 1, .shards = 16, .batch_size = 256},
+                              [&](AccessObservation&& event) {
+                                  if (event.epoch != next++) ordered = false;
+                                  if (event.epoch % 2 == 0)
+                                      throw std::runtime_error("expected");
+                              });
+    CHECK(queue.TryRecordBatch({}) == 0);
+    for (uint64_t i = 0; i < 64; ++i) {
+        CHECK(queue.TryRecord({.access = Access(), .epoch = i}));
+        CHECK(queue.WaitIdle(5s));
+        CHECK(queue.Snapshot().pending == 0);
+    }
+    queue.Stop();
+    CHECK(queue.TryRecordBatch({{.access = Access()}, {.access = Access()}}) ==
+          0);
+    const auto s = queue.Snapshot();
+    CHECK(ordered && next == 64 && s.processed == 32 && s.failed == 32);
+    CHECK(s.stopped == 2 && s.dropped == 2 && s.pending == 0);
 }
 
 void QueueExceptionIsolation() {
@@ -419,6 +484,31 @@ void AsyncMatchesSynchronousStatistics() {
     }
 }
 
+void RuntimeBatchObservations() {
+    IoPatternRuntime::Config config;
+    config.collector.now_ns = [] { return uint64_t{99}; };
+    config.enable_async_access = true;
+    IoPatternRuntime runtime({}, config);
+    auto access = Access();
+    const auto stale = runtime.AccessEpoch(access.object);
+    runtime.InvalidateAccess(access.object);
+    const auto epoch = runtime.AccessEpoch(access.object);
+    std::vector<AccessObservation> batch(65,
+                                         {.access = access, .epoch = epoch});
+    batch.front().epoch = stale;
+    batch.back().access.operation = IoOperation::kPut;
+    CHECK(runtime.TryRecordBatch(std::move(batch)) == 65);
+    CHECK(runtime.WaitForAccessIdle(5s));
+    const auto stats = runtime.AccessStats();
+    CHECK(stats.accepted == 65 && stats.processed == 65 && stats.dropped == 0);
+    CHECK(runtime.ObservabilitySnapshot().report_drop_count == 1);
+    const auto snapshot = runtime.Snapshot();
+    CHECK(snapshot.keys.size() == 1);
+    CHECK(snapshot.keys.front().access_count_window == 64);
+    CHECK(snapshot.keys.front().write_frequency == 1);
+    CHECK(snapshot.keys.front().last_access_time_ns == 99);
+}
+
 void BenchmarkAccessLatency(bool async) {
     using Clock = std::chrono::steady_clock;
     constexpr size_t warmup = 1000, samples = 10000;
@@ -516,6 +606,9 @@ int main(int argc, char** argv) {
             {"queue concurrent accounting/order",
              QueueConcurrentAccountingAndOrdering},
             {"queue exception isolation", QueueExceptionIsolation},
+            {"shared shard integrity", QueueSharedShardIntegrity},
+            {"single slot reuse and failures", QueueReuseAndFailures},
+            {"runtime batch observations", RuntimeBatchObservations},
             {"epoch/window semantics", EpochAndWindowSemantics},
             {"policy semantics/indexes", PolicySemanticsAndIndexes},
             {"missing feedback", FeedbackMissingIsNotFailure},

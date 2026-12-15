@@ -166,6 +166,8 @@ class IoPatternRuntime final {
     void InvalidateAccess(const ObjectRef& object);
     bool TryRecordAccess(AccessRecord record, uint64_t epoch,
                          bool admission = false);
+    bool TryRecordObservation(AccessObservation&& event);
+    size_t TryRecordBatch(std::vector<AccessObservation>&& events);
     bool WaitForAccessIdle(std::chrono::milliseconds timeout);
     AsyncAccessRecorder::Stats AccessStats() const;
     void RecordStorageMetric(const StorageMetric& metric);

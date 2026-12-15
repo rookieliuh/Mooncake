@@ -2514,7 +2514,7 @@ class MasterService {
     io_pattern::AccessObservation GetObservation(
         const TenantId& tenant, const std::string& key, uint64_t size,
         const Replica::Descriptor& replica) const;
-    void RecordIoAccess(io_pattern::AccessObservation event);
+    void RecordIoAccess(io_pattern::AccessObservation&& event);
     std::shared_ptr<io_pattern::IoPatternRuntime> io_pattern_runtime_;
     std::shared_ptr<io_pattern::CfmService> io_pattern_cfm_service_;
 

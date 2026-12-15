@@ -9,9 +9,15 @@
 
 - Master 单 key GET、batch GET、PUT/Upsert 恢复访问观测，默认通过异步队列。
 - 队列预分配，默认总计 4096 个槽、16 个分片，单个后台线程每批最多取 256 条。
-  生产者只尝试获取队列锁；锁竞争、队列满、停止时拒绝该统计，不等待后台。
+  同一租户下的同一 key 总是进入同一分片。生产者最多尝试 8 次 CAS 预留槽位，
+  写完才发布。消费者只按预留顺序读取，同片前序事件尚未发布时先处理其他片。
   上限是队列槽位加一批正在处理的事件，字节数仍取决于 key 长度。
-  空闲后首条记录尝试唤醒消费者；持续流量下合并唤醒，达到阈值（默认 32 条）或约 1 ms 等待到期时处理。定时等待不是统计可见性的硬截止，调度和后台处理也会带来延迟。
+  空闲后首条记录尝试唤醒消费者。持续流量下按分片深度或批内发布数合并唤醒，
+  默认阈值 32 条，温态等待约 1 ms。超时、调度和后台工作都会影响统计可见时间。
+- BatchGet 日志直接使用正式查询结果。逐项日志保留 key、下标、副本数和状态，
+  时间只在整批记录，避免为了测量单项再次查询、计命中和续租。对照测试请在独立
+  Master 进程中分别设置 `MC_HIFREQ_LOG_SAMPLE_RATE=0` 和 `=1`。
+  异步批量提交沿用 `MASTER_GET_IO_RECORD` 计时，单次提交使用 `MASTER_IO_ACCESS_SUBMIT`。
 - PutEnd 的元数据事务独立为 `PutEndMetadata`，成功返回且释放锁后提交观测。
   batch GET 在所有分片作用域结束后提交。单 key GET 已释放元数据分片锁，仍
   保留原有 snapshot 共享锁作用域；异步提交不等待 collector 或策略锁。
@@ -41,7 +47,7 @@
 `disabled` 在构造事件前关闭 Master 访问记录（包括批量缓冲的预留），不关闭 CFM 报告、压力驱逐或整个 IO pattern。`sync` 与 `async` 使用相同的 epoch 检查和准入入口。
 本次没有修改租约、pin、引用计数、元数据的权威性或实际释放内存的安全条件。
 
-## 本机已执行的验证
+## 初版的本机验证记录（c3bfad13，早于分片队列改造）
 
 环境：Windows x86_64，Zig 0.14.1 提供的 C++20 工具链，`-O2`。
 独立测试编译实际 collector、queue、analyzer、policy、executor、runtime 源码。
@@ -103,6 +109,11 @@ cmake -S mooncake-store/tests/io_pattern_standalone -B build/io-pattern-core \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE='-O2 -DNDEBUG'
 cmake --build build/io-pattern-core -j
 ctest --test-dir build/io-pattern-core --output-on-failure
+
+# CPU 队列对照。参数依次为线程数、全局事件数/秒、秒数、批大小、
+# uniform/hot/single、种子、可选的逐 key 输出路径。
+build/io-pattern-core/recorder_bench 8 300000 10 1 uniform 42
+build/io-pattern-core/recorder_bench 8 873000 10 32 hot 42 /tmp/iop-hot.csv
 
 git show 95d8ef07:mooncake-store/src/io_pattern/policy_strategies.cpp \
   > /tmp/mooncake-old-policy.cpp
@@ -180,7 +191,9 @@ git -C ../Mooncake-io-baseline-enabled apply \
 ### 观测口径与验收建议
 
 - 每 30 秒的 `[IO-ACCESS]` 日志包含 `accepted/processed/dropped/failed/pending`。
-  `processed` 表示回调正常返回，包含被 epoch 校验拒绝的观测；不表示全部写入统计。
+  `accepted` 按成功预留的槽位累计。`pending` 包含尚在发布和正在回调的事件。
+  `dropped = contended + full + stopped`，分别为预留重试耗尽、分片满和停止。
+  `processed` 表示回调正常返回，包含被 epoch 校验拒绝的观测，不能证明全部写入统计。
   `report_drops` 包含 collector 的丢弃及队列拒绝/异常，不能与 `dropped` 再相加。
 - 生产者停止、队列排空后，应满足 `accepted = processed + failed`，`pending = 0`。
   运行中快照是多个独立原子读，不要求瞬间等式严格成立。
@@ -190,7 +203,7 @@ git -C ../Mooncake-io-baseline-enabled apply \
 - 比较 B 与 A1 的 P99/P99.9 和 CPU；建议先以 P99 至少改善 20%、成功吞吐不下降
   为目标。若硬件传输已是瓶颈，吞吐不变也可能合理，需看 Master CPU 与尾延迟。
   对照 B-off，建议正常负载吞吐差不超过 5%。这些目标要按团队业务 SLO 调整。
-- 新版 `MASTER_IO_ACCESS_SUBMIT` 只覆盖前台每 key 的提交，不含构造事件；全部前台开销应比较等到达率下 B 与 B-off 的端到端尾延迟及 Master CPU。原 `MASTER_IO_*`
+- `MASTER_IO_ACCESS_SUBMIT` 覆盖单条提交，不含构造事件和异步批量入口。全部前台开销应比较等到达率下 B 与 B-off 的端到端尾延迟及 Master CPU。原 `MASTER_IO_*`
   采集/反馈点在 async 模式跑在后台，不能再从单次 GET 总耗时里相减。
   `MASTER_GET_IO_RECORD` 现在覆盖一次 batch 提交，旧版按分片记录；比较时按 key
   数和 RPC 数归一化，不能直接比较两个版本该点的平均值。
@@ -208,7 +221,9 @@ git -C ../Mooncake-io-baseline-enabled apply \
   元数据。未来若需要严格世代隔离，应接入对象版本，而非扩大无限 tombstone 表。
 - 默认 collector 的 100k key 容量和既有淘汰/老化行为没有改写。长期 key 集合轮换
   可能触发容量丢弃/降级，必须在持续运行测试中报告，不能将其掩盖为队列问题。
-- 队列满或分片锁竞争可能造成采样偏差；未实现自动采样权重修正。
+- 队列满或分片预留竞争可能造成采样偏差。上面的 recorder_bench 只在消费端按 key
+  计数，不含 Collector、策略执行或 RPC。hot 使 90% 访问落在前 200 个 key，
+  single 仅访问一个 key。比较拒绝前先核对实际发送率和迟发超过 100 µs 的批次占比。
 - 队列关闭需先停止生产者；同一 recorder 不支持多个线程同时调用 `Stop`，也不能
   在自己的回调里等待 `WaitIdle`。runtime 按先停采集、再停策略工作线程的顺序退出。
 - 独立测试通过不能替代完整 Linux Master/Store 编译、既有框架测试和真实压测。

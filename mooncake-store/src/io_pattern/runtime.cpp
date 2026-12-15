@@ -149,11 +149,24 @@ void IoPatternRuntime::InvalidateAccess(const ObjectRef& object) {
 
 bool IoPatternRuntime::TryRecordAccess(AccessRecord record, uint64_t epoch,
                                        bool admission) {
-    if (!record.observed_at_ns) record.observed_at_ns = ObservationTimeNs();
-    return async_access_ &&
-           async_access_->TryRecord({.access = std::move(record),
-                                     .epoch = epoch,
-                                     .admission = admission});
+    return TryRecordObservation(
+        {.access = std::move(record), .epoch = epoch, .admission = admission});
+}
+
+bool IoPatternRuntime::TryRecordObservation(AccessObservation&& event) {
+    if (!event.access.observed_at_ns)
+        event.access.observed_at_ns = ObservationTimeNs();
+    return async_access_ && async_access_->TryRecord(std::move(event));
+}
+
+size_t IoPatternRuntime::TryRecordBatch(
+    std::vector<AccessObservation>&& events) {
+    if (!async_access_) return 0;
+    for (auto& event : events) {
+        if (!event.access.observed_at_ns)
+            event.access.observed_at_ns = ObservationTimeNs();
+    }
+    return async_access_->TryRecordBatch(std::move(events));
 }
 
 bool IoPatternRuntime::WaitForAccessIdle(std::chrono::milliseconds timeout) {
