@@ -30,6 +30,19 @@ class EvictionStrategy : public std::enable_shared_from_this<EvictionStrategy> {
     }
     virtual std::string EvictKey(void) = 0;
     virtual size_t GetSize(void) { return all_key_list_.size(); }
+    // Reconcile a snapshot without re-enqueuing survivors or changing order.
+    template <typename Keep>
+    void RetainKeys(Keep keep) {
+        for (auto it = all_key_list_.begin(); it != all_key_list_.end();) {
+            if (keep(*it)) {
+                ++it;
+            } else {
+                all_key_idx_map_.erase(*it);
+                it = all_key_list_.erase(it);
+            }
+        }
+    }
+
     void CleanUp(void) {
         all_key_list_.clear();
         all_key_idx_map_.clear();

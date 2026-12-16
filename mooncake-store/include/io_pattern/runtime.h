@@ -120,9 +120,8 @@ class IoPatternRuntime final {
         // sees no storage-pressure request (merged L1 ratio below the high
         // watermark) still runs a bounded eviction of the coldest keys, so
         // eviction is driven by cold/hot analysis rather than only by memory
-        // pressure. Candidate selection and handler execution are identical to
-        // pressure eviction; the cycle report marks `cold_eviction=true` so
-        // logs/metrics can distinguish the two drivers.
+        // pressure. The handler may reclaim only the selected candidates.
+        // The cycle report marks this driver with `cold_eviction=true`.
         bool report_driven_cold_eviction{false};
         // Only keys idle (idle_time_us) at least this long are eligible for a
         // cold-eviction pass. 0 disables the idle gate.
@@ -226,6 +225,7 @@ class IoPatternRuntime final {
         IoPatternSnapshot snapshot;
         PolicyResult result;
         bool analysis_degraded{false};
+        bool planning_degraded{false};
         uint64_t analysis_elapsed_us{0};
     };
     PlannedPolicy BuildPolicy(

@@ -5,7 +5,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -43,6 +45,18 @@ class OffloadOnEvictTest : public ::testing::Test {
     static ErrorCode ExecuteEvictionPlan(MasterService* service,
                                          const io_pattern::EvictionPlan& plan) {
         return service->io_pattern_runtime_->ExecuteCommand(plan);
+    }
+
+    // Force the global fallback's try_lock to fail on the executing thread.
+    // A call to that fallback is then observable without relying on which
+    // victim a lease-ordered sweep happens to choose.
+    static ErrorCode ExecuteWithFallbackBusy(
+        MasterService* service, const io_pattern::EvictionPlan& plan) {
+        std::lock_guard lock(service->legacy_eviction_mutex_);
+        auto result = std::async(std::launch::async, [&] {
+            return ExecuteEvictionPlan(service, plan);
+        });
+        return result.get();
     }
 
     // Friend access to the embedded CFM endpoint, so a test can drive a real
@@ -507,6 +521,38 @@ TEST_F(OffloadOnEvictTest, LegacyEvictionFallbackRunsForUnderDeliveringPlan) {
     // A real shortfall runs the legacy path: the segment is mounted, so a
     // capacity is known and the guard mutex is free.
     EXPECT_TRUE(RunLegacyEvictionFallbackForTesting(service.get(), 1));
+}
+
+TEST_F(OffloadOnEvictTest, OnlyPressureCanReclaimOutsideTheCandidateSet) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_offload = false;
+    config.offload_on_evict = false;
+    auto service = std::make_unique<MasterService>(config);
+    const auto ctx = PrepareSegment(*service, "bounded-eviction",
+                                    kDefaultSegmentBase, 8 * 1024 * 1024);
+    PutObject(*service, ctx.client_id, "cold", 4096);
+    PutObject(*service, ctx.client_id, "keep", 4096);
+
+    io_pattern::EvictionPlan plan{
+        .source_tier = io_pattern::CacheTier::kL1Host,
+        .target_bytes = 8192,
+        .candidates = {io_pattern::EvictionCandidate{
+            .object = {TenantId::Default(), "cold"}, .bytes = 4096}},
+        .allow_global_fallback = false};
+    // Only half the budget is available. The caller must accept partial work.
+    EXPECT_EQ(ExecuteWithFallbackBusy(service.get(), plan), ErrorCode::OK);
+    EXPECT_FALSE(HasCompleteMemoryReplica(*service, "cold"));
+    EXPECT_TRUE(HasCompleteMemoryReplica(*service, "keep"));
+    // Replaying the now stale plan cannot recover any bytes.
+    EXPECT_EQ(ExecuteWithFallbackBusy(service.get(), plan), ErrorCode::OK);
+    plan.allow_global_fallback = true;
+    EXPECT_EQ(ExecuteWithFallbackBusy(service.get(), plan),
+              ErrorCode::OBJECT_NOT_FOUND);
+    plan.candidates.clear();
+    EXPECT_EQ(ExecuteWithFallbackBusy(service.get(), plan),
+              ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_TRUE(HasCompleteMemoryReplica(*service, "keep"));
 }
 
 // =============================================================================

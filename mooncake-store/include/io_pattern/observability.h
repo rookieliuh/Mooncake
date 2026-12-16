@@ -17,6 +17,8 @@ struct IoPatternObservabilitySnapshot {
     float strategy_hit_rate{0.0F};
     float false_positive_rate{0.0F};
     float policy_decision_qps{0.0F};
+    // Independent of the aggregate degraded flag and collection warnings.
+    bool policy_fallback_active{false};
 };
 
 // Thread-safe counters for IO Pattern operational metrics.

@@ -21,23 +21,6 @@ const KeyMetrics* FindMetrics(const ObjectRef& object,
     return it == snapshot.keys.end() ? nullptr : &*it;
 }
 
-// Whether the object already has a replica deeper in the storage ladder, which
-// is what makes evicting this copy safe. Compared by TierDepth rather than by
-// enum value: kLocalDisk is declared last for wire compatibility but sits
-// directly below host memory, so index order is not storage order.
-bool HasLowerTierReplica(const KeyMetrics& key, CacheTier tier) {
-    const int depth = TierDepth(tier);
-    for (const CacheTier candidate : kAllCacheTiers) {
-        if (TierDepth(candidate) <= depth) {
-            continue;
-        }
-        if (key.replica_tiers & CacheTierBit(candidate)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 CacheTier TierDownTarget(CacheTier source, TierDownMode mode) {
     if (source == CacheTier::kL3NofSsd) return CacheTier::kL3NofSsd;
     if (mode == TierDownMode::kSkipHost && source == CacheTier::kL0Hbm) {
@@ -76,45 +59,16 @@ EvictionPlan ScoreBasedEvictionOps::Evaluate(const PolicyContext& context,
     if (context.tier_down) {
         plan.tier_down_target_bytes = target_bytes;
     }
-    // A demotion copies the key down and keeps its MEMORY replica, so a key that
-    // already has a replica below this tier has nothing left to copy. It must be
-    // excluded or the driver spins forever on the same victims: the key stays an
-    // L1 candidate, the scorer prefers lower-replica-backed victims for eviction
-    // (see lower_replica_weight below), and every cycle would spend its whole
-    // budget re-copying the same keys while the rest of the cold set is never
-    // paved. Eviction has no such problem -- it removes the replica, so the next
-    // cycle picks fresh victims -- which is why this exclusion is tier-down only.
-    const auto is_already_paved = [&context, tier](const KeyMetrics& key) {
-        return context.tier_down && HasLowerTierReplica(key, tier);
-    };
     uint64_t max_block_size = 0;
     uint32_t max_other_replicas = 0;
     for (const auto& key : context.snapshot.keys) {
-        if ((key.replica_tiers & CacheTierBit(tier)) == 0 || key.pinned) {
-            continue;
-        }
-        if (context.min_idle_time_us != 0 &&
-            key.idle_time_us < context.min_idle_time_us) {
-            continue;
-        }
-        if (is_already_paved(key)) {
-            continue;
-        }
+        if (!IsEvictionEligible(context, tier, key)) continue;
         max_block_size = std::max(max_block_size, key.block_size);
         max_other_replicas = std::max(max_other_replicas,
                                       key.other_replica_count);
     }
     for (const auto& key : context.snapshot.keys) {
-        if ((key.replica_tiers & CacheTierBit(tier)) == 0 || key.pinned) {
-            continue;
-        }
-        if (context.min_idle_time_us != 0 &&
-            key.idle_time_us < context.min_idle_time_us) {
-            continue;
-        }
-        if (is_already_paved(key)) {
-            continue;
-        }
+        if (!IsEvictionEligible(context, tier, key)) continue;
         const KeyPattern* pattern = nullptr;
         if (context.indexed) {
             const auto it = context.pattern_index.find(key.object);

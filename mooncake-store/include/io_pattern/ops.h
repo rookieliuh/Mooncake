@@ -7,6 +7,32 @@
 
 namespace mooncake::io_pattern {
 
+// Whether the object already has a replica deeper in the storage ladder, which
+// is what makes evicting this copy safe. Compared by TierDepth rather than by
+// enum value: kLocalDisk is declared last for wire compatibility but sits
+// directly below host memory, so index order is not storage order.
+inline bool HasLowerTierReplica(const KeyMetrics& key, CacheTier tier) {
+    const int depth = TierDepth(tier);
+    for (const CacheTier candidate : kAllCacheTiers) {
+        if (TierDepth(candidate) <= depth) {
+            continue;
+        }
+        if (key.replica_tiers & CacheTierBit(candidate)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A demotion keeps the source replica. Skip keys already copied down so
+// subsequent passes can make progress. They remain eligible for reclaim.
+inline bool IsEvictionEligible(const PolicyContext& context, CacheTier tier,
+                               const KeyMetrics& key) {
+    return (key.replica_tiers & CacheTierBit(tier)) && !key.pinned &&
+           key.idle_time_us >= context.min_idle_time_us &&
+           !(context.tier_down && HasLowerTierReplica(key, tier));
+}
+
 // Produces an eviction plan; it does not move or delete data.
 class EvictionOps {
    public:

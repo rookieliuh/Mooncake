@@ -242,7 +242,9 @@ std::string CfmBinaryCodec::EncodeMetricBatch(const MetricBatch& batch) const {
 std::string CfmBinaryCodec::EncodePolicy(const PolicyCommand& command) const {
     std::string output;
     if (const auto* eviction = std::get_if<EvictionPlan>(&command)) {
-        AppendHeader(output, 'E');
+        // Keep the pressure format byte-for-byte compatible. An older peer
+        // must reject a bounded plan rather than widen it to global eviction.
+        AppendHeader(output, eviction->allow_global_fallback ? 'E' : 'B');
         AppendEnum(output, eviction->source_tier);
         Append(output, eviction->target_bytes);
         Append(output, static_cast<uint32_t>(eviction->candidates.size()));
@@ -285,8 +287,9 @@ std::optional<PolicyCommand> CfmBinaryCodec::DecodePolicy(
                    ? std::optional<PolicyCommand>(std::move(plan))
                    : std::nullopt;
     }
-    if (type == 'E') {
+    if (type == 'E' || type == 'B') {
         EvictionPlan plan;
+        plan.allow_global_fallback = type == 'E';
         uint32_t count = 0;
         if (!ReadEnum(payload, offset, plan.source_tier) ||
             !Read(payload, offset, plan.target_bytes) ||
@@ -304,11 +307,9 @@ std::optional<PolicyCommand> CfmBinaryCodec::DecodePolicy(
             }
             plan.candidates.push_back(std::move(candidate));
         }
-        // Optional tier-down trailer. A payload encoded before tier down existed
-        // ends here, and both fields keep their defaults (kEvict / 0), which is
-        // exactly the pre-tier-down meaning of the plan. A partly written trailer
-        // is a decode error rather than a silent default.
-        if (offset < payload.size()) {
+        // Only legacy 'E' messages can predate the tier-down trailer. A
+        // bounded plan always carries the complete budget and action list.
+        if (type == 'B' || offset < payload.size()) {
             if (!Read(payload, offset, plan.tier_down_target_bytes)) {
                 return std::nullopt;
             }

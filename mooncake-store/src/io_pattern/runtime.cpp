@@ -352,9 +352,12 @@ PolicyExecutionStatus IoPatternRuntime::CommitPolicy(PlannedPolicy& planned) {
     const auto& snapshot = planned.snapshot;
     const auto& result = planned.result;
     auto status = executor_.Execute(result);
-    status.degraded = status.degraded || result.degraded;
+    // A persistent collector warning must not count as a new policy failure
+    // on every cycle. Keep executor errors and planning failures independent.
     const bool failed = IsPolicyFailure(status.eviction) ||
-                        IsPolicyFailure(status.prefetch) || status.degraded;
+                        IsPolicyFailure(status.prefetch) || status.degraded ||
+                        planned.planning_degraded;
+    status.degraded = status.degraded || result.degraded;
     if (failed)
         policy_->RecordFailure();
     else
@@ -432,10 +435,10 @@ IoPatternRuntime::PlannedPolicy IoPatternRuntime::BuildPolicy(
         policy_->ExecutePolicy(context, eviction_tier, eviction_bytes,
                                CacheTier::kL1Host, trace, admissions);
     planned.snapshot = std::move(context.snapshot);
-    planned.result.degraded =
-        planned.result.degraded || collector_->degraded() ||
-        planned.analysis_degraded ||
+    planned.planning_degraded =
+        planned.result.degraded || planned.analysis_degraded ||
         planned.analysis_elapsed_us > config_.analysis_timeout_us;
+    planned.result.degraded = planned.planning_degraded || collector_->degraded();
     observability_.RecordPolicyDecision(
         !planned.result.eviction.candidates.empty() ||
         !planned.result.prefetch.candidates.empty());
@@ -709,6 +712,11 @@ void IoPatternRuntime::RunReportDrivenCycle(bool allow_pressure) {
     auto planned = BuildPolicy(eviction_tier, eviction_bytes, trace, admissions,
                                "report-driven", cold_idle_threshold_us,
                                tier_down, std::move(snapshot));
+    // Only a pressure request may spend a shortfall outside its candidates.
+    // In particular, a cold pass can have a zero idle threshold.
+    if (report.cold_eviction || report.tier_down) {
+        planned.result.eviction.allow_global_fallback = false;
+    }
     report.analysis_elapsed_us = planned.analysis_elapsed_us;
     const auto& result = planned.result;
     report.eviction_candidates = result.eviction.candidates.size();
@@ -725,7 +733,7 @@ void IoPatternRuntime::RunReportDrivenCycle(bool allow_pressure) {
     // report for observability.
     if (report.eviction_candidates == 0) {
         planned.result.eviction.target_bytes = 0;
-        planned.result.eviction.candidates.clear();
+        planned.result.eviction.tier_down_target_bytes = 0;
     }
     const auto status = CommitPolicy(planned);
     report.degraded = status.degraded || planned.result.degraded;
@@ -831,6 +839,7 @@ IoPatternObservabilitySnapshot IoPatternRuntime::ObservabilitySnapshot(
                              .count();
     }
     auto result = observability_.Snapshot(window_seconds);
+    result.policy_fallback_active = policy_->degraded();
     // Read cumulative counters directly: subtracting before/after counters in
     // overlapping producers double-counted another producer's drops.
     result.report_drop_count = collector_->dropped();

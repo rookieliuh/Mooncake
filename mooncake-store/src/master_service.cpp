@@ -766,8 +766,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                         << plan.target_bytes
                         << " reclaim_target=" << reclaim_target
                         << " total_freed=" << total_freed
+                        << " allow_global_fallback=" << plan.allow_global_fallback
                         << " candidates=" << plan.candidates.size();
-                    if (total_freed >= reclaim_target) {
+                    if (!plan.allow_global_fallback ||
+                        total_freed >= reclaim_target) {
                         return ErrorCode::OK;
                     }
                     // The plan under-delivered its *reclaim* target: its
@@ -12833,7 +12835,8 @@ void MasterService::EvictionThreadFunc() {
                       << " pending=" << stats.pending
                       << " report_drops=" << obs.report_drop_count
                       << " contended=" << stats.contended
-                      << " full=" << stats.full << " stopped=" << stats.stopped;
+                      << " full=" << stats.full << " stopped=" << stats.stopped
+                      << " policy_fallback=" << obs.policy_fallback_active;
             next_io_log =
                 std::chrono::steady_clock::now() + std::chrono::seconds(30);
         }

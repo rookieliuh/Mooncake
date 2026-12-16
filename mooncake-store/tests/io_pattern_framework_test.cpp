@@ -968,6 +968,28 @@ TEST(IoPatternFrameworkTest, BinaryCfmCodecCarriesTierDownActionAndBudget) {
     EXPECT_EQ(old.candidates[0].action, EvictionAction::kEvict);
     EXPECT_EQ(old.candidates[1].action, EvictionAction::kEvict);
     EXPECT_EQ(old.tier_down_target_bytes, 0u);
+    EXPECT_TRUE(old.allow_global_fallback);
+    EXPECT_TRUE(out.allow_global_fallback);
+}
+
+TEST(IoPatternFrameworkTest, BoundedEvictionSurvivesCfmRoundTrip) {
+    CfmBinaryCodec codec;
+    EvictionPlan plan{.source_tier = CacheTier::kL1Host,
+                      .target_bytes = 8192,
+                      .candidates = {EvictionCandidate{
+                          .object = {TenantId::Default(), "cold"},
+                          .bytes = 4096}},
+                      .allow_global_fallback = false};
+    const auto payload = codec.EncodePolicy(plan);
+    const auto decoded = codec.DecodePolicy(payload);
+    ASSERT_TRUE(decoded.has_value());
+    const auto& out = std::get<EvictionPlan>(*decoded);
+    EXPECT_FALSE(out.allow_global_fallback);
+    EXPECT_EQ(out.target_bytes, 8192u);
+    ASSERT_EQ(out.candidates.size(), 1u);
+    EXPECT_EQ(out.candidates.front().bytes, 4096u);
+    const auto truncated = payload.substr(0, payload.size() - 1);
+    EXPECT_FALSE(codec.DecodePolicy(truncated).has_value());
 }
 
 TEST(IoPatternFrameworkTest, InProcessCfmTransportDispatchesReports) {
@@ -1335,6 +1357,7 @@ TEST(IoPatternFrameworkTest, ReportDrivenColdEvictionRunsWithoutPressure) {
     IoPatternRuntime::Config config;
     config.report_driven_execution = true;
     config.report_driven_cold_eviction = true;
+    config.tick_interval_ms = 0;
     config.report_driven_cold_eviction_bytes = 128ULL * 1024 * 1024;
     config.report_driven_cold_idle_threshold_us = 0;  // any idle L1 key counts
     config.analysis_timeout_us = 30'000'000;
@@ -1346,7 +1369,9 @@ TEST(IoPatternFrameworkTest, ReportDrivenColdEvictionRunsWithoutPressure) {
         };
     auto rt = std::make_shared<IoPatternRuntime>(
         IoPatternRuntime::Handlers{
-            .eviction = [&eviction_handled](const EvictionPlan&) {
+            .eviction = [&eviction_handled](const EvictionPlan& plan) {
+                EXPECT_FALSE(plan.allow_global_fallback);
+                EXPECT_EQ(plan.target_bytes, 128ULL * 1024 * 1024);
                 ++eviction_handled;
                 return ErrorCode::OK;
             },
@@ -1511,6 +1536,7 @@ TEST(IoPatternFrameworkTest, ReportDrivenTierDownYieldsToPressureEviction) {
     std::lock_guard plan_lock(plan_mutex);
     ASSERT_TRUE(handled_plan.has_value());
     EXPECT_EQ(handled_plan->tier_down_target_bytes, 0u);
+    EXPECT_TRUE(handled_plan->allow_global_fallback);
     ASSERT_FALSE(handled_plan->candidates.empty());
     for (const auto& candidate : handled_plan->candidates) {
         EXPECT_EQ(candidate.action, EvictionAction::kEvict);
@@ -1966,6 +1992,124 @@ TEST(IoPatternFrameworkTest, LegacyEvictionAdapterUsesLruFallback) {
     const auto plan = fallback.Evaluate(context, CacheTier::kL1Host, 10);
     ASSERT_EQ(plan.candidates.size(), 1);
     EXPECT_EQ(plan.candidates.front().object.key, "first");
+}
+
+TEST(IoPatternFrameworkTest, CapacityWarningAndPressureFallbackAreIndependent) {
+    IoPatternRuntime::Config config;
+    config.collector.max_total_keys = 1;
+    config.report_driven_execution = true;
+    config.tick_interval_ms = 0;
+    config.analysis_timeout_us = 30'000'000;
+    int calls = 0;
+    IoPatternRuntime runtime(
+        {.eviction = [&](const EvictionPlan& plan) {
+             EXPECT_TRUE(plan.allow_global_fallback);
+             EXPECT_EQ(plan.target_bytes, 4096u);
+             if (++calls <= 3) return ErrorCode::INTERNAL_ERROR;
+             EXPECT_TRUE(plan.candidates.empty());
+             return ErrorCode::OK;
+         },
+         .prefetch = [](const PrefetchPlan&) { return ErrorCode::OK; },
+         .admission = [](const AdmissionResult&) { return ErrorCode::OK; }},
+        config);
+    for (const std::string key : {"tracked", "overflow"}) {
+        const AccessRecord record{.object = {TenantId::Default(), key},
+                                  .block_size = 4096,
+                                  .tier = CacheTier::kL1Host,
+                                  .operation = IoOperation::kGet,
+                                  .is_hit = true};
+        runtime.RecordAccess(key, record);
+    }
+    for (int i = 0; i < 3; ++i) {
+        runtime.RequestReportDrivenExecution();
+        runtime.WaitForReportDrivenIdle();
+    }
+    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(runtime.ObservabilitySnapshot().report_drop_count, 1u);
+    EXPECT_TRUE(runtime.degraded());
+    EXPECT_FALSE(runtime.ObservabilitySnapshot().policy_fallback_active);
+    for (int i = 1; i <= 3; ++i) {
+        EXPECT_EQ(runtime.Execute(CacheTier::kL1Host, 4096, {}).eviction,
+                  ErrorCode::INTERNAL_ERROR);
+        EXPECT_EQ(runtime.ObservabilitySnapshot().policy_fallback_active,
+                  i == 3);
+    }
+    runtime.RecordTierEvent({.type = CacheEventType::kRemoved,
+                             .object = {TenantId::Default(), "tracked"},
+                             .source_tier = CacheTier::kL1Host});
+    EXPECT_EQ(runtime.Execute(CacheTier::kL1Host, 4096, {}).eviction,
+              ErrorCode::OK);
+    EXPECT_EQ(calls, 4);
+    EXPECT_TRUE(runtime.ObservabilitySnapshot().policy_fallback_active);
+}
+
+TEST(IoPatternFrameworkTest, LegacyLruHonorsDriverAndAccessTime) {
+    LegacyEvictionOps fallback(std::make_shared<LRUEvictionStrategy>());
+    PolicyContext context;
+    const auto host = CacheTier::kL1Host;
+    auto key = [&](const std::string& name, uint64_t last) {
+        return KeyMetrics{.object = {TenantId::Default(), name},
+                          .last_access_time_ns = last,
+                          .idle_time_us = 100 - last,
+                          .block_size = 4096,
+                          .replica_tiers = CacheTierBit(host)};
+    };
+    auto pinned = key("pinned", 1);
+    pinned.pinned = true;
+    auto paved = key("paved", 2);
+    paved.replica_tiers |= CacheTierBit(CacheTier::kLocalDisk);
+    context.snapshot.keys = {key("a-hot", 100), pinned, paved,
+                             key("middle", 50), key("z-old", 10)};
+    context.BuildIndexes();
+    context.min_idle_time_us = 50;
+    context.tier_down = true;
+    const auto plan = fallback.Evaluate(context, host, 16384);
+    EXPECT_EQ(plan.tier_down_target_bytes, plan.target_bytes);
+    ASSERT_EQ(plan.candidates.size(), 2u);
+    EXPECT_EQ(plan.candidates[0].object.key, "z-old");
+    EXPECT_EQ(plan.candidates[1].object.key, "middle");
+    for (const auto& c : plan.candidates)
+        EXPECT_EQ(c.action, EvictionAction::kTierDown);
+    context.tier_down = false;
+    const auto reclaim = fallback.Evaluate(context, host, 4096);
+    ASSERT_EQ(reclaim.candidates.size(), 1u);
+    EXPECT_EQ(reclaim.candidates.front().object.key, "paved");
+    EXPECT_EQ(reclaim.candidates.front().action, EvictionAction::kEvict);
+}
+
+TEST(IoPatternFrameworkTest, LegacyFifoRetainsUniqueSurvivorsAcrossSnapshots) {
+    auto fifo = std::make_shared<FIFOEvictionStrategy>();
+    LegacyEvictionOps fallback(fifo);
+    PolicyContext context;
+    const auto host = CacheTier::kL1Host;
+    auto key = [&](const std::string& tenant) {
+        return KeyMetrics{.object = {TenantId(tenant), "same"},
+                          .block_size = 4096,
+                          .replica_tiers = CacheTierBit(host)};
+    };
+    auto a = key("a"), b = key("b"), c = key("c"), d = key("d");
+    context.snapshot.keys = {a, b, c, d};
+    const auto first = fallback.Evaluate(context, host, 4096);
+    ASSERT_EQ(first.candidates.size(), 1u);
+    EXPECT_EQ(first.candidates.front().object, a.object);
+    EXPECT_EQ(fifo->GetSize(), 3u);
+    b.last_access_time_ns = 999;
+    // c disappeared, b and d stay ahead of a despite the new snapshot order.
+    context.snapshot.keys = {a, d, b, b};
+    const auto next = fallback.Evaluate(context, host, 16384);
+    ASSERT_EQ(next.candidates.size(), 3u);
+    EXPECT_EQ(next.candidates[0].object, b.object);
+    EXPECT_EQ(next.candidates[1].object, d.object);
+    EXPECT_EQ(next.candidates[2].object, a.object);
+    for (int i = 0; i < 100; ++i) {
+        fallback.Evaluate(context, host, 4096);
+        EXPECT_EQ(fifo->GetSize(), 2u);
+    }
+    context.snapshot.keys.clear();
+    const auto empty = fallback.Evaluate(context, host, 4096);
+    EXPECT_EQ(fifo->GetSize(), 0u);
+    EXPECT_TRUE(empty.candidates.empty());
+    EXPECT_EQ(empty.target_bytes, 4096u);
 }
 
 TEST(IoPatternFrameworkTest, ScoreBasedEvictionMayCrossTheByteTarget) {

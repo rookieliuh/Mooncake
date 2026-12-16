@@ -301,6 +301,10 @@ struct EvictionPlan {
     // can tell a tier-down budget from a reclaim budget instead of treating the
     // whole plan as memory to free.
     uint64_t tier_down_target_bytes{0};
+    // Pressure plans may recover a shortfall with lease-ordered eviction.
+    // Background plans are limited to their candidates, even when a lease
+    // or pin prevents the executor from reclaiming the planned bytes.
+    bool allow_global_fallback{true};
 };
 
 enum class AdmissionDecision : uint8_t {
