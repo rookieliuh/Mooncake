@@ -1,4 +1,5 @@
 #include "master_service.h"
+#include "io_pattern/nof_tier.h"
 
 #include <array>
 #include <algorithm>
@@ -452,6 +453,80 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // policy only runs on the local watermark thread, the local Put admission
     // path or explicit execute_* RPCs.
     io_pattern_config.report_driven_execution = true;
+    const auto tier_cfg = NofTierConfig::Environment();
+    if (tier_cfg.mode != NofTierConfig::Mode::Off) {
+#ifndef USE_NOF
+        throw std::invalid_argument("MC_TIER_MODE requires USE_NOF");
+#else
+        if (config.enable_ha || config.enable_snapshot ||
+            config.enable_multi_tenants || config.enable_snapshot_restore ||
+            io_access_mode_ == IoAccessMode::kDisabled) {
+            throw std::invalid_argument(
+                "NoF tier requires standalone Master, IO Pattern and no "
+                "snapshots");
+        }
+        auto allocate = [this, tier_cfg](bool ssd,
+                                         uint64_t bytes) -> NofTier::Permit {
+            auto access = ssd ? nof_segment_manager_.getAllocatorAccess()
+                              : segment_manager_.getAllocatorAccess();
+            const auto* list = access.getAllocatorManager().getAllocators(
+                ssd ? tier_cfg.ssd : tier_cfg.memory);
+            // Never fall back to a different namespace or an ambiguous owner.
+            if (!list || list->size() != 1 || !list->front()) return {};
+            const auto& alloc = list->front();
+            auto buf = alloc->allocate(bytes);
+            if (!buf || buf->size() != bytes ||
+                reinterpret_cast<uintptr_t>(buf->data()) % tier_cfg.block ||
+                alloc->getTransportEndpoint().empty())
+                return {};
+            auto type = ssd ? ReplicaType::NOF_SSD : ReplicaType::MEMORY;
+            auto* replica =
+                new Replica(std::move(buf), ReplicaStatus::PROCESSING, type);
+            alloc->HoldTierRange();
+            return NofTier::Permit(replica, [alloc](Replica* ptr) {
+                delete ptr;
+                alloc->DropTierRange();
+            });
+        };
+        auto owner = [this, tier_cfg](const UUID& id) {
+            auto access = segment_manager_.getSegmentAccess();
+            UUID current{};
+            return access.IsSegmentAllocatable(tier_cfg.memory) &&
+                   access.GetClientIdBySegmentName(tier_cfg.memory, current) ==
+                       ErrorCode::OK &&
+                   current == id;
+        };
+        auto observe = [this, tier_cfg](const std::string& key, uint64_t bytes,
+                                        bool write, bool ssd) {
+            if (!ObserveMasterAccess()) return;
+            io_pattern::AccessObservation event;
+            auto& a = event.access;
+            a.object = {TenantId(tier_cfg.tenant), key};
+            a.observed_at_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            a.block_size = bytes;
+            a.tier = ssd ? io_pattern::CacheTier::kL3NofSsd
+                         : io_pattern::CacheTier::kL1Host;
+            a.operation = write ? io_pattern::IoOperation::kPut
+                                : io_pattern::IoOperation::kGet;
+            a.is_hit = true;
+            event.epoch = io_pattern_runtime_->AccessEpoch(a.object);
+            RecordIoAccess(std::move(event));
+        };
+        nof_tier_ =
+            std::make_shared<NofTier>(tier_cfg, allocate, owner, observe);
+        io_pattern_config.tick_interval_ms = 1000;
+        io_pattern_config.nof_plan = [tier = nof_tier_](
+                                         const io_pattern::PolicyContext& ctx,
+                                         bool degraded) {
+            auto& metrics = MasterMetricManager::instance();
+            tier->Plan(ctx, metrics.get_global_mem_used_ratio(),
+                       metrics.get_global_nof_used_ratio(), degraded);
+        };
+#endif
+    }
     // Mirror the master's own high/low watermark semantics so a merged-report
     // eviction cycle reclaims the same excess as the local eviction thread
     // (target ratio = high watermark - eviction ratio; clamped to >= 0).
@@ -8443,6 +8518,8 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (nof_tier_ && nof_tier_->Matches(key))
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     auto normalized_tenant_result = ResolveTenantIdForWrite(tenant_id);
     if (!normalized_tenant_result) {
         return tl::make_unexpected(normalized_tenant_result.error());
@@ -9289,6 +9366,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (nof_tier_ && nof_tier_->Matches(key))
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     auto normalized_tenant_result = ResolveTenantIdForWrite(tenant_id);
     if (!normalized_tenant_result) {
         return tl::make_unexpected(normalized_tenant_result.error());
@@ -15822,6 +15901,13 @@ MasterService::MetadataSerializer::DeserializeMetadata(
     }
 
     return metadata;
+}
+
+tl::expected<TierReply, ErrorCode> MasterService::TierAccess(
+    const UUID& client_id, const std::string& tenant, const TierRequest& req) {
+    if (!nof_tier_)
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    return nof_tier_->Handle(client_id, tenant, req);
 }
 
 tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(

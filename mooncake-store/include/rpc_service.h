@@ -436,6 +436,10 @@ class WrappedMasterService {
 
     tl::expected<QueryTaskResponse, ErrorCode> QueryTask(const UUID& task_id);
 
+    tl::expected<TierReply, ErrorCode> TierAccess(const UUID& client_id,
+                                                  const std::string& tenant,
+                                                  const TierRequest& request);
+
     tl::expected<std::vector<TaskAssignment>, ErrorCode> FetchTasks(
         const UUID& client_id, size_t batch_size);
 

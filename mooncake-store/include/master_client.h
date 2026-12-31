@@ -905,6 +905,7 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<std::vector<TaskAssignment>, ErrorCode>
     FetchTasks(size_t batch_size);
+    tl::expected<TierReply, ErrorCode> TierAccess(const TierRequest& req);
 
     /**
      * @brief Mark the task as complete

@@ -381,6 +381,9 @@ ErrorCode ScopedSegmentAccess::PrepareUnmountSegment(
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
+    if (it->second.buf_allocator && it->second.buf_allocator->HasTierRanges()) {
+        return ErrorCode::OBJECT_REPLICA_BUSY;
+    }
     auto& mounted_segment = it->second;
     auto& segment = mounted_segment.segment;
     metrics_dec_capacity = segment.size;
@@ -430,6 +433,9 @@ ErrorCode ScopedSegmentAccess::PrepareGracefulUnmountSegment(
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
+    if (it->second.buf_allocator && it->second.buf_allocator->HasTierRanges()) {
+        return ErrorCode::OBJECT_REPLICA_BUSY;
+    }
     auto& mounted_segment = it->second;
     auto& segment = mounted_segment.segment;
 
@@ -1484,6 +1490,9 @@ ErrorCode ScopedNoFSegmentAccess::PrepareUnmountSegment(
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
 
+    if (it->second.buf_allocator && it->second.buf_allocator->HasTierRanges()) {
+        return ErrorCode::OBJECT_REPLICA_BUSY;
+    }
     auto& mounted_segment = it->second;
     auto& segment = mounted_segment.segment;
     metrics_dec_capacity = segment.size;

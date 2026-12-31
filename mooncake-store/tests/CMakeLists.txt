@@ -52,6 +52,7 @@ function(add_ha_test name)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+add_store_test(nof_tier_test nof_tier_test.cpp)
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
 add_store_test(vsegment_test vsegment_test.cpp)
 add_store_test(vsegment_reconcile_pending_test vsegment_reconcile_pending_test.cpp)

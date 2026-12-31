@@ -76,6 +76,8 @@ set(MOONCAKE_STORE_SOURCES
     utils/file_util.cpp
     task_manager.cpp
     local_hot_cache.cpp
+    io_pattern/nof_tier.cpp
+    nof_tier_client.cpp
     io_pattern/collector_impl.cpp
     io_pattern/async_access_recorder.cpp
     io_pattern/reporter.cpp

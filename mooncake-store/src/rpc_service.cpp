@@ -1668,6 +1668,11 @@ tl::expected<QueryTaskResponse, ErrorCode> WrappedMasterService::QueryTask(
         [] { MasterMetricManager::instance().inc_query_task_failures(); });
 }
 
+tl::expected<TierReply, ErrorCode> WrappedMasterService::TierAccess(
+    const UUID& client_id, const std::string& tenant, const TierRequest& req) {
+    return master_service_.TierAccess(client_id, tenant, req);
+}
+
 tl::expected<std::vector<TaskAssignment>, ErrorCode>
 WrappedMasterService::FetchTasks(const UUID& client_id, size_t batch_size) {
     return execute_rpc(
@@ -2508,6 +2513,8 @@ void RegisterRpcService(
     server.register_handler<&mooncake::WrappedMasterService::CreateMoveTask>(
         &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::QueryTask>(
+        &wrapped_master_service);
+    server.register_handler<&mooncake::WrappedMasterService::TierAccess>(
         &wrapped_master_service);
     server.register_handler<&mooncake::WrappedMasterService::FetchTasks>(
         &wrapped_master_service);

@@ -388,6 +388,11 @@ struct RpcNameTraits<&WrappedMasterService::QueryTask> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::TierAccess> {
+    static constexpr const char* value = "TierAccess";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::FetchTasks> {
     static constexpr const char* value = "FetchTasks";
 };
@@ -3111,6 +3116,12 @@ tl::expected<void, ErrorCode> MasterClient::CopyEnd(
         client_id_, key, tenant_id);
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<TierReply, ErrorCode> MasterClient::TierAccess(
+    const TierRequest& req) {
+    return invoke_rpc<&WrappedMasterService::TierAccess, TierReply>(
+        client_id_, tenant_id_.value(), req);
 }
 
 tl::expected<std::vector<TaskAssignment>, ErrorCode> MasterClient::FetchTasks(

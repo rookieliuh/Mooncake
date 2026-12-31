@@ -434,6 +434,13 @@ IoPatternRuntime::PlannedPolicy IoPatternRuntime::BuildPolicy(
     planned.result =
         policy_->ExecutePolicy(context, eviction_tier, eviction_bytes,
                                CacheTier::kL1Host, trace, admissions);
+    if (config_.nof_plan && session_id == "report-driven") {
+        config_.nof_plan(context, planned.analysis_degraded ||
+                                      planned.analysis_elapsed_us >
+                                          config_.analysis_timeout_us ||
+                                      planned.result.degraded ||
+                                      collector_->degraded());
+    }
     planned.snapshot = std::move(context.snapshot);
     planned.planning_degraded =
         planned.result.degraded || planned.analysis_degraded ||
@@ -494,10 +501,10 @@ void IoPatternRuntime::ReportDrivenWorker() {
     // never pave cold data down or reclaim it. When either driver is configured
     // the worker wakes on a timer as well; clusters that configure neither pay no
     // periodic analysis, and a tick can never fire with a zero interval.
-    const bool tick_enabled = config_.report_driven_execution &&
-                              config_.tick_interval_ms != 0 &&
-                              (config_.tier_down_bytes_per_cycle != 0 ||
-                               config_.report_driven_cold_eviction);
+    const bool tick_enabled =
+        config_.report_driven_execution && config_.tick_interval_ms != 0 &&
+        (config_.tier_down_bytes_per_cycle != 0 ||
+         config_.report_driven_cold_eviction || config_.nof_plan);
     const auto tick_interval =
         std::chrono::milliseconds(static_cast<int64_t>(config_.tick_interval_ms));
     while (true) {

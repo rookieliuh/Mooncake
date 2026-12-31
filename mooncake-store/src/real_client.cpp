@@ -3165,6 +3165,8 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         LOG(ERROR) << "Client buffer allocator is not provided";
         return nullptr;
     }
+    if (client_->IsTierKey(key))
+        return client_->TierRead(key, client_buffer_allocator);
 
     // One dice roll per request (MC_HIFREQ_LOG_SAMPLE_RATE, default 1.0) gates
     // both the breakdown timing capture and its emission below.
@@ -3591,6 +3593,13 @@ RealClient::batch_get_buffer_internal(
     }
 
     if (keys.empty()) {
+        return final_results;
+    }
+    if (client_->HasTierKeys(keys)) {
+        const auto &pool = client_buffer_allocator ? client_buffer_allocator
+                                                   : client_buffer_allocator_;
+        for (size_t i = 0; i < keys.size(); ++i)
+            final_results[i] = get_buffer_internal(keys[i], pool);
         return final_results;
     }
 

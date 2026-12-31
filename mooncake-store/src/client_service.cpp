@@ -355,6 +355,7 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    StopTier();
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -1431,6 +1432,7 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
 
     client->InitTransferSubmitter();
+    client->StartTier();
     // Initialize local hot cache
     err = client->InitLocalHotCache();
     if (err != ErrorCode::OK) {
@@ -3082,6 +3084,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config,
                                              bool enable_upsert_from_diagnostics) {
+    if (IsTierKey(key)) return TierWrite(key, slices, config);
     const uint64_t trace_id = mooncake::logging::CurrentTraceId();
     const bool breakdown_log =
         enable_upsert_from_diagnostics &&
@@ -3253,6 +3256,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config) {
+    if (HasTierKeys(keys)) {
+        std::vector<tl::expected<void, ErrorCode>> results;
+        if (keys.size() != batched_slices.size() || config.group_ids)
+            return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+        results.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i)
+            results.emplace_back(Upsert(keys[i], batched_slices[i], config));
+        return results;
+    }
     ReplicateConfig client_cfg = AttachHostId(config);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
@@ -4543,6 +4555,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
+    if (IsTierKey(key)) {
+        TierRequest req;
+        req.op = TierOp::Remove;
+        req.key = key;
+        auto r = master_client_.TierAccess(req);
+        if (!r) return tl::unexpected(r.error());
+        return {};
+    }
     if (hot_cache_) {
         hot_cache_->BumpKeyGeneration(key);
     }
@@ -4605,6 +4625,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
         hot_cache_->BumpKeyGenerations(keys);
     }
 
+    if (HasTierKeys(keys)) {
+        std::vector<tl::expected<void, ErrorCode>> out;
+        out.reserve(keys.size());
+        for (const auto& key : keys) out.push_back(Remove(key, force));
+        return out;
+    }
     auto results = master_client_.BatchRemove(keys, force);
 
     if (hot_cache_) {
@@ -4845,6 +4871,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
 tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
                                                      size_t size) {
+    std::lock_guard tier_lock(tier_unmount_mutex_);
     std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.end();
 
@@ -4964,6 +4991,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     const UUID& segment_id, uint64_t grace_period_ms,
     std::function<void(const UUID&)> cleanup_callback) {
+    std::lock_guard tier_lock(tier_unmount_mutex_);
     std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.find(segment_id);
     if (segment == mounted_segments_.end()) {

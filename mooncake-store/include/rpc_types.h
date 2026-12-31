@@ -13,6 +13,42 @@
 
 namespace mooncake {
 
+// Opt-in tier RPC. Descriptors are returned only to the holder of a grant.
+// A release is sent only after successful completion, never on a timeout.
+enum class TierOp : uint8_t {
+    Read,
+    BeginWrite,
+    CommitWrite,
+    AbortWrite,
+    Remove,
+    Poll,
+    Finish,
+    Release,
+    Status,
+    Seal,
+    Cancel
+};
+
+struct TierRequest {
+    TierOp op{TierOp::Status};
+    std::string key;
+    UUID id{};
+    uint64_t bytes{0};
+    std::vector<UUID> releases;
+    uint64_t checksum{0};
+};
+YLT_REFL(TierRequest, op, key, id, bytes, releases, checksum);
+
+struct TierReply {
+    UUID id{};
+    uint64_t bytes{0};
+    std::vector<Replica::Descriptor> replicas;
+    uint64_t chunk{0}, rate{0}, iops{0};
+    std::string status;
+    uint64_t checksum{0};
+};
+YLT_REFL(TierReply, id, bytes, replicas, chunk, rate, iops, status, checksum);
+
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;

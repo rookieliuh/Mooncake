@@ -112,6 +112,16 @@ class BufferAllocatorBase {
    public:
     virtual ~BufferAllocatorBase() = default;
 
+    // Tier allocation holds are acquired under the segment registry's
+    // shared lock; prepare-unmount tests them under its exclusive lock.
+    void HoldTierRange() { ++tier_ranges_; }
+    void DropTierRange() { --tier_ranges_; }
+    bool HasTierRanges() const { return tier_ranges_.load() != 0; }
+
+   private:
+    std::atomic<size_t> tier_ranges_{0};
+
+   public:
     virtual std::unique_ptr<AllocatedBuffer> allocate(size_t size) = 0;
     virtual void deallocate(AllocatedBuffer* handle) = 0;
     virtual size_t capacity() const = 0;

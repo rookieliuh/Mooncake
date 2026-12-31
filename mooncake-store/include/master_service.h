@@ -1129,6 +1129,10 @@ class MasterService {
      * @brief fetch tasks assigned to a client
      * @return list of tasks
      */
+    tl::expected<TierReply, ErrorCode> TierAccess(const UUID& client_id,
+                                                  const std::string& tenant,
+                                                  const TierRequest& request);
+
     tl::expected<std::vector<TaskAssignment>, ErrorCode> FetchTasks(
         const UUID& client_id, size_t batch_size);
 
@@ -2926,6 +2930,7 @@ class MasterService {
     // Segment management
     SegmentManager segment_manager_;
     NoFSegmentManager nof_segment_manager_;
+    std::shared_ptr<class NofTier> nof_tier_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;

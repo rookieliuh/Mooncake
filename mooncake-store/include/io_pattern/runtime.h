@@ -100,6 +100,7 @@ class IoPatternRuntime final {
         // runtimes; MasterService enables it on the SubMaster that owns the
         // reported keys.
         bool report_driven_execution{false};
+        std::function<void(const PolicyContext&, bool)> nof_plan;
         // Storage metric ratio (L1Host memory) at or above which the merged
         // snapshot is considered under pressure and an eviction cycle is
         // executed. Mirrors the master's own high-watermark trigger.

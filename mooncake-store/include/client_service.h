@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
@@ -86,6 +87,16 @@ class Client {
     }
 
     const UUID& getClientId() const { return client_id_; }
+    bool IsTierKey(const std::string& key) const {
+        return !tier_prefix_.empty() &&
+               key.compare(0, tier_prefix_.size(), tier_prefix_) == 0;
+    }
+    bool HasTierKeys(const std::vector<std::string>& keys) const;
+    std::shared_ptr<BufferHandle> TierRead(
+        const std::string& key,
+        const std::shared_ptr<ClientBufferAllocator>& pool);
+    tl::expected<TierReply, ErrorCode> TierStatus();
+    tl::expected<void, ErrorCode> SealTierKey(const std::string& key);
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
     void SetVSegmentTransferPlanner(
         std::shared_ptr<vsegment::VSegmentTransferPlanner> planner) {
@@ -1007,6 +1018,24 @@ class Client {
         const std::set<std::string>& failed_endpoints);
 
     // Client identification
+    void StartTier();
+    void StopTier();
+    void FlushTierReads();
+    void RunTierTask(const TierReply& grant);
+    tl::expected<void, ErrorCode> TierWrite(const std::string& key,
+                                            const std::vector<Slice>& slices,
+                                            const ReplicateConfig& config);
+    std::string tier_prefix_;
+    std::atomic<bool> tier_running_{false};
+    std::thread tier_worker_, tier_flush_;
+    std::mutex tier_unmount_mutex_;
+    struct alignas(64) AckLane {
+        std::mutex mutex;
+        std::vector<UUID> ids;
+    };
+    std::array<AckLane, 16> tier_lanes_;
+    std::chrono::steady_clock::time_point tier_next_io_{};
+
     const UUID client_id_;
 
     // Client-side metrics
